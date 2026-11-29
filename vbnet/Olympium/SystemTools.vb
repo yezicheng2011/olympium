@@ -195,6 +195,17 @@ Namespace Olympium
             ' auto-launches via Wine with zero manual configuration.
             WineAutoRunner.EnsureBinfmtRegistered()
 
+            ' olympium-storage.service normally has put the state directories on the
+            ' data disk before this runs. Without systemd's help (a hand-started
+            ' session), do it here; it does nothing when it has already run.
+            Try
+                Dim storage = "/usr/libexec/dev-desktop/olympium-storage"
+                If IsExecutable(storage) AndAlso Not File.Exists("/run/olympium/storage.status") Then
+                    RunCmd({storage}, 120)
+                End If
+            Catch
+            End Try
+
             For Each m In {"bochs", "virtio_gpu"}
                 RunCmd({"modprobe", m}, 5)
             Next
@@ -216,9 +227,9 @@ Namespace Olympium
             Dim env As New Dictionary(Of String, String) From {
                 {"BROWSER", "/usr/bin/firefox"},
                 {"MOZ_ENABLE_WAYLAND", "1"},
-                {"OLYMPIUM_DESK_HOME", "/var/lib/olympium/desk"}
+                {"OLYMPIUM_DESK_HOME", SessionDeskRoot}
             }
-            Directory.CreateDirectory("/var/lib/olympium/desk")
+            Directory.CreateDirectory(SessionDeskRoot)
             If CmdlineHas("olympium.contrast=1") Then env("DEV_DESK_CONTRAST") = "1"
             If CmdlineHas("olympium.gles=1") Then
                 env("WLR_RENDERER") = "gles2"
@@ -414,18 +425,16 @@ Namespace Olympium
                 Return 2
             End If
 
-            ' Ensure live-ISO overlayfs DPREFIX sits on tmpfs so Darling's container mounts cleanly.
-            If String.IsNullOrEmpty(Environment.GetEnvironmentVariable("DPREFIX")) Then
-                Dim uid = NativeBridge.getuid()
-                Dim xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")
-                Dim tmpBase = If(Not String.IsNullOrEmpty(xdg) AndAlso Directory.Exists(xdg), xdg, "/run")
-                Dim macDir = Path.Combine(tmpBase, $"olympium-mac-{uid}")
-                Try
-                    Directory.CreateDirectory(macDir)
-                    NativeBridge.chmod(macDir, &H1C0UI)
-                    env("DPREFIX") = Path.Combine(macDir, "prefix")
-                Catch
-                End Try
+            ' Darling's container is an overlay mount whose upper directory is the prefix,
+            ' and the kernel refuses an overlay on an overlay. The live root (including
+            ' /root) is one, so the default ~/.darling cannot work: the prefix goes on the
+            ' ext4 data disk (see DarlingPrefix).
+            Dim prefix = DarlingPrefix()
+            If Not String.IsNullOrEmpty(prefix) Then env("DPREFIX") = prefix
+            ' darling stops with "Cannot detect your home directory!" when HOME is unset
+            ' (binfmt_misc and services start programs without one).
+            If String.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOME")) Then
+                env("HOME") = If(Not String.IsNullOrEmpty(HomeDirFromPasswd()), HomeDirFromPasswd(), "/root")
             End If
 
             ' Probe Mach-O architectures (Intel x86_64/i386 vs Apple Silicon M-series arm64 vs Universal2).
@@ -478,19 +487,69 @@ Namespace Olympium
                 argv.Add(darling)
             End If
 
-            ' Warm up Darling container before executing the Mac app.
-            Dim warmBin = argv(argv.Count - 1)
-            For tries As Integer = 0 To 8
-                Dim wargs As New List(Of String)(argv) From {"shell", "true"}
-                If RunCmd(wargs, 10, env).ExitCode = 0 Then Exit For
-                Thread.Sleep(500)
-            Next
+            ' Bring Darling's container up before executing the Mac app. `darling shell`
+            ' blocks with no timeout, and prints nothing, when darlingserver or launchd
+            ' stalls, so the work is done by olympium-darling-init: it runs the warm-up as a
+            ' watched child, prints progress and Darling's own output, stops and restarts a
+            ' stuck start, and fails (status 4) within OLYMPIUM_DARLING_INIT_TIMEOUT seconds
+            ' (120) with the prefix, the stage reached, darling's output and process states.
+            Dim initHelper = EnvOr("OLYMPIUM_DARLING_INIT_HELPER", "/usr/libexec/dev-desktop/olympium-darling-init")
+            If IsExecutable(initHelper) Then
+                env("OLYMPIUM_DARLING_CMD") = String.Join(" ", argv)
+                Dim irc = RunPassthrough({initHelper}, env)
+                If irc <> 0 Then
+                    If irc = 127 Then Console.Error.WriteLine("olympium-mac-run: cannot run " & initHelper)
+                    Return If(irc = 3, 3, 4)
+                End If
+                env("OLYMPIUM_DARLING_INIT_DONE") = "1"
+            Else
+                ' A source tree without the helper: the older warm-up, `darling shell true`
+                ' with no pipes, retried, then one run that shows darling's message.
+                Dim warmed = False
+                Dim lastTry = 7
+                For tries As Integer = 1 To lastTry
+                    Dim wargs As New List(Of String) From {"/bin/sh", "-c", "exec ""$@"" </dev/null >/dev/null 2>&1", "olympium-mac-run"}
+                    wargs.AddRange(argv)
+                    wargs.Add("shell")
+                    wargs.Add("true")
+                    If RunCmd(wargs, 15, env).ExitCode = 0 Then
+                        warmed = True
+                        Exit For
+                    End If
+                    If tries = 3 Then Console.Error.WriteLine("olympium-mac-run: waiting for Darling's container to start (prefix " & If(String.IsNullOrEmpty(prefix), "~/.darling", prefix) & ")")
+                    Thread.Sleep(1000)
+                Next
+                If Not warmed Then
+                    Dim diag = RunCmd(New List(Of String)(argv) From {"shell", "true"}, 15, env)
+                    Console.Error.WriteLine("olympium-mac-run: Darling's container did not start (prefix " & If(String.IsNullOrEmpty(prefix), "~/.darling", prefix) & ")")
+                    If Not String.IsNullOrWhiteSpace(diag.Output) Then Console.Error.WriteLine(diag.Output.Trim())
+                    Return 4
+                End If
+            End If
 
             argv.Add(program)
             For i As Integer = extraStart To args.Length - 1
                 argv.Add(args(i))
             Next
-            Return RunPassthrough(argv, env)
+            Return RunPassthrough(WithSafeDarlingStdin(argv), env)
+        End Function
+
+        ' Darling's relay for a program (`darling PROGRAM`, `darling shell CMD`) polls its stdin.
+        ' A terminal as stdin never ends it and the call hangs with no output, and /dev/null
+        ' breaks the container's mount-namespace RPC. So the program runs under a small
+        ' /bin/sh that, when stdin is a TTY or /dev/null, gives it a pipe that is held open and
+        ' never written (an O_RDWR FIFO, unlinked at once, nothing left behind); a pipe or file
+        ' the caller gave is passed through, and without a FIFO stdin is closed.
+        Private Function WithSafeDarlingStdin(argv As IList(Of String)) As List(Of String)
+            Dim script = "if [ -t 0 ] || [ /proc/self/fd/0 -ef /dev/null ]; then " &
+                         "d=$(mktemp -d ""${XDG_RUNTIME_DIR:-/tmp}/olympium-mac-stdin.XXXXXX"" 2>/dev/null) || d=; " &
+                         "if [ -n ""$d"" ] && mkfifo -m 600 ""$d/in"" 2>/dev/null; then " &
+                         "exec 3<>""$d/in""; rm -rf ""$d""; exec ""$@"" <&3 3<&-; fi; " &
+                         "[ -n ""$d"" ] && rm -rf ""$d""; exec ""$@"" <&-; fi; exec ""$@"""
+            If Not IsExecutable("/bin/sh") Then Return New List(Of String)(argv)
+            Dim wrapped As New List(Of String) From {"/bin/sh", "-c", script, "olympium-mac-run"}
+            wrapped.AddRange(argv)
+            Return wrapped
         End Function
 
         Public Function RunFirefoxLaunch(args As String()) As Integer

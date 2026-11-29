@@ -664,6 +664,15 @@ Namespace Olympium
                     Dim prefix = WineAutoRunner.WinePrefixPath()
                     Dim ms As Long = 0
                     Dim st = WineAutoRunner.PreparePrefix(prefix, ms)
+                    ' A server started in an unfinished prefix leaves Wine without its Windows directory.
+                    Dim prepEnv As New Dictionary(Of String, String) From {
+                        {"WINEPREFIX", prefix}, {"WINEDLLOVERRIDES", "mscoree,mshtml="}, {"WINEDEBUG", "-all"}
+                    }
+                    Dim prepDetail = ""
+                    If Not WineAutoRunner.EnsurePrefixInitialised(prefix, prepEnv, prepDetail) Then
+                        Console.WriteLine("prewarm: the Wine prefix could not be built: " & prepDetail)
+                        Return 0
+                    End If
                     Dim sw = Stopwatch.StartNew()
                     WineAutoRunner.KeepWineServer(prefix, 600)
                     RunCmd({"/usr/bin/wine", "cmd", "/c", "exit"}, 30, New Dictionary(Of String, String) From {

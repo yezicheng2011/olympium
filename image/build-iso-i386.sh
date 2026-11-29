@@ -335,7 +335,7 @@ mount_chroot
 rm -rf "$ROOT/tmp/iso"
 mkdir -p "$ROOT/tmp/iso"
 cp -a "$WORK/." "$ROOT/tmp/iso/"
-chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-i386.iso /tmp/iso -- -volid OLYMPIUM
+chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-i386.iso /tmp/iso -volid OLYMPIUM
 cp "$ROOT/tmp/dev-live-i386.iso" "$out"
 rm -rf "$ROOT/tmp/iso" "$ROOT/tmp/dev-live-i386.iso"
 umount_chroot

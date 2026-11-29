@@ -1,6 +1,7 @@
 [Unit]
 Description=Olympium desktop
-After=systemd-udev-trigger.service systemd-user-sessions.service
+Wants=olympium-storage.service
+After=systemd-udev-trigger.service systemd-user-sessions.service olympium-storage.service systemd-binfmt.service
 [Service]
 Type=simple
 ExecStart=/usr/libexec/dev-desktop/run-session

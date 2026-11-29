@@ -8,8 +8,10 @@ Guest images are not stored in git and are not placed in the ISO unless the exac
 | iOS firmware or App Store packages | No | iOS is not part of this system. |
 | Windows installation media | No | Proprietary. A wrapper license does not cover it. |
 | Google Play or GMS | No | Not redistributable here. |
-| OpenHarmony factory images | No | The pinned Olympium revision downloads a checksummed image when its own terms allow and does not treat the image as part of the Apache-2.0 source. This ISO does not copy that download. |
-| Android Cuttlefish images | No | Same rule. No image is vendored to avoid a license guess. |
+| OpenHarmony runtime (`hdc`, Oniro 6.1 emulator images) | Optional layer, on by default for amd64 test builds | `image/stage-mobile-runtimes.py` fetches the pinned, checksummed publisher archives (Apache-2.0 / Eclipse Oniro) into `live/olympium-openharmony.squashfs`. They are not in git and not part of the Apache-2.0 source. `OLYMPIUM_PACK_OPENHARMONY=0` leaves them out. |
+| Android 17 emulator + `system-images;android-37.0` + microG | Optional layer, on by default for amd64 test builds | Pinned, checksummed downloads from Google and the microG project go into `live/olympium-android.squashfs`. The emulator and system image are under the Android SDK License: use the layer for testing, build with `OLYMPIUM_PACK_ANDROID=0` to publish, and the runtime downloads on first use onto the data disk instead. See `docs/runtime-layers-and-storage.md`. |
+| microG Services Core, microG Companion | Yes, in the Android layer | Apache-2.0. Not the proprietary Google Play Store. |
+| Android Cuttlefish images | No | Not used. |
 | Ubuntu 24.04 packages used as the Linux base | Yes, inside the squashfs | Ubuntu publishes those packages for redistribution. Their copyright files stay in `/usr/share/doc`. Versions are listed in `sbom.tsv`. The desktop title is not Ubuntu. |
 
-A first-use download inside Olympium, when that program is installed, remains that program's behavior: pinned checksums, no substitution of a forbidden file by a mirror, and no use of a download to get around a license that forbids redistribution. This ISO does not add a second downloader for those guests.
+The Android runtime also has a first-use download (`olympium-android ensure-runtime`, used automatically when the layer is absent): pinned URL, size and checksum, HTTPS only, onto the data disk. It does not substitute a mirror and does not get around a license.

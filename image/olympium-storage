@@ -1,0 +1,266 @@
+#!/bin/bash
+# Copyright 2026 Development Desktop contributors
+# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+#
+# olympium-storage: give the live system a large writable area.
+#
+# A live boot keeps every write in a RAM-backed overlay (live-boot sizes it at
+# half the RAM, 2 GB on a 4 GB machine). A Wine prefix, the Android emulator's
+# user data, share-file copies and OpenHarmony session state fill that in
+# minutes and then every write fails with "No space left on device".
+#
+# This tool looks for a real disk and moves the bulky state onto it:
+#
+#   1. a file system labelled OLYMPIUM-DATA (any disk or partition), else
+#   2. olympium.data=/dev/XXX on the kernel command line, else
+#   3. the first whole disk that is completely blank (no partition table, no
+#      file system signature) and at least 2 GiB. A blank disk is formatted
+#      ext4 with the label OLYMPIUM-DATA. A disk that holds anything at all is
+#      never touched, and neither is the disk the live medium is read from.
+#
+# The disk is mounted at /var/lib/olympium-data. Then
+#
+#   /var/lib/olympium  becomes an overlay: the read-only copy in the image (the
+#                      prebuilt Wine prefix) is the lower layer, writes go to
+#                      the disk. Wine, Android's AVD, interop, OpenHarmony and
+#                      Darling state all live under it.
+#   /var/tmp           is bind mounted from the disk.
+#
+# Kernel command line:
+#   olympium.data=none        do nothing
+#   olympium.data=/dev/vdb    use this device (formatted only if blank, or if
+#                             olympium.datafmt=1 is also given)
+#   olympium.datafmt=1        allow formatting the device named above
+#
+# It acts only on a live boot (/run/live exists); OLYMPIUM_STORAGE_FORCE=1 overrides.
+# Environment (tests): OLYMPIUM_STORAGE_DRYRUN=1 prints what would be done.
+#                      OLYMPIUM_STORAGE_CMDLINE overrides /proc/cmdline.
+# Exit status is 0 even when no disk is found, so boot never waits on it.
+set -u
+PATH=$PATH:/usr/sbin:/usr/bin:/sbin:/bin
+DATA=${OLYMPIUM_DATA_MOUNT:-/var/lib/olympium-data}
+STATE=${OLYMPIUM_STORAGE_STATE:-/run/olympium}
+LABEL=OLYMPIUM-DATA
+MIN_BYTES=$((2 * 1024 * 1024 * 1024))
+DRY=${OLYMPIUM_STORAGE_DRYRUN:-0}
+CMDLINE=${OLYMPIUM_STORAGE_CMDLINE:-$(cat /proc/cmdline 2>/dev/null || true)}
+
+say() {
+	echo "olympium-storage: $*"
+	[ "$DRY" = 1 ] || { [ -w /dev/kmsg ] && echo "<6>olympium-storage: $*" > /dev/kmsg; } 2>/dev/null || true
+}
+
+act() {
+	if [ "$DRY" = 1 ]; then
+		echo "+ $*"
+	else
+		"$@"
+	fi
+}
+
+cmdline_value() {
+	local key=$1 w
+	for w in $CMDLINE; do
+		case "$w" in
+		"$key"=*) printf '%s\n' "${w#*=}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+write_status() {
+	[ "$DRY" = 1 ] && { echo "status: $*"; return; }
+	mkdir -p "$STATE"
+	printf '%s\n' "$@" > "$STATE/storage.status"
+	case "$1" in
+	mode=disk) printf '%s\n' "$DATA" > "$STATE/data-dir" ;;
+	*) rm -f "$STATE/data-dir" ;;
+	esac
+}
+
+# Whole disk that holds the live medium, if the medium is a disk.
+medium_disk() {
+	local src mnt pk
+	for mnt in /run/live/medium /lib/live/mount/medium /cdrom; do
+		src=$(findmnt -rn -o SOURCE "$mnt" 2>/dev/null) || continue
+		[ -n "$src" ] || continue
+		pk=$(lsblk -rno PKNAME "$src" 2>/dev/null | head -n 1)
+		if [ -n "$pk" ]; then
+			echo "/dev/$pk"
+		else
+			echo "$src"
+		fi
+		return 0
+	done
+	return 1
+}
+
+is_blank() {
+	local dev=$1 sig
+	sig=$(blkid -p -o export "$dev" 2>/dev/null || true)
+	[ -z "$sig" ] || return 1
+	sig=$(wipefs -n "$dev" 2>/dev/null | tail -n +2 || true)
+	[ -z "$sig" ]
+}
+
+find_labelled() {
+	local dev
+	for l in "$LABEL" olympium-data; do
+		dev=$(blkid -L "$l" 2>/dev/null || true)
+		[ -n "$dev" ] && { echo "$dev"; return 0; }
+	done
+	return 1
+}
+
+find_blank_disk() {
+	local medium name type ro size parts
+	medium=$(medium_disk || true)
+	while read -r name type ro size; do
+		[ "$type" = disk ] || continue
+		[ "$ro" = 0 ] || continue
+		[ "${size:-0}" -ge "$MIN_BYTES" ] || continue
+		case "$name" in /dev/loop*|/dev/ram*|/dev/zram*|/dev/sr*|/dev/fd*|/dev/nbd*) continue ;; esac
+		[ "$name" = "$medium" ] && continue
+		parts=$(lsblk -rno NAME "$name" 2>/dev/null | wc -l)
+		[ "$parts" -le 1 ] || continue
+		if lsblk -rno MOUNTPOINT "$name" 2>/dev/null | grep -q .; then
+			continue
+		fi
+		is_blank "$name" || continue
+		echo "$name"
+		return 0
+	done < <(lsblk -dbnpr -o NAME,TYPE,RO,SIZE 2>/dev/null)
+	return 1
+}
+
+mount_overlay_state() {
+	local dir=/var/lib/olympium lower_img=${OLYMPIUM_STORAGE_LOWER:-/run/live/rootfs/filesystem.squashfs/var/lib/olympium}
+	local upper=$DATA/olympium/upper work=$DATA/olympium/work
+	act install -d -m 0755 "$upper" "$work" "$dir"
+	if mountpoint -q "$dir" 2>/dev/null; then
+		say "$dir is already a mount point"
+		return 0
+	fi
+	local lower=""
+	# Files written here since boot (before this ran) stay visible. live-boot's
+	# overlay keeps the writes of the root file system in /run/live/overlay/rw.
+	local rootup=${OLYMPIUM_STORAGE_ROOT_UPPER:-/run/live/overlay/rw/var/lib/olympium}
+	[ -d "$rootup" ] && lower=$rootup
+	if [ -d "$lower_img" ]; then
+		lower=${lower:+$lower:}$lower_img
+	fi
+	if [ -n "$lower" ]; then
+		if act mount -t overlay overlay \
+			-o "lowerdir=$lower,upperdir=$upper,workdir=$work,index=off,xino=off" "$dir"; then
+			say "$dir is an overlay: image copy below, writes on $DATA"
+			return 0
+		fi
+		say "overlay mount failed; falling back to a copy of the image state"
+	fi
+	local plain=$DATA/olympium/plain
+	act install -d -m 0755 "$plain"
+	if [ -d "$dir" ] && [ -z "$(ls -A "$plain" 2>/dev/null)" ]; then
+		act cp -a "$dir/." "$plain/" 2>/dev/null || true
+		if [ -d "$lower_img" ]; then
+			act cp -a --no-clobber "$lower_img/." "$plain/" 2>/dev/null || true
+		fi
+	fi
+	act mount --bind "$plain" "$dir"
+	say "$dir is a bind mount of $plain"
+}
+
+main() {
+	if [ "${1:-}" = status ]; then
+		cat "$STATE/storage.status" 2>/dev/null || echo "mode=unknown"
+		df -h "$DATA" /var/lib/olympium 2>/dev/null || true
+		return 0
+	fi
+
+	# Only a live boot has the RAM-overlay problem, and this must never touch the
+	# disks of an ordinary machine it is run on by mistake.
+	if [ "$DRY" != 1 ] && [ "${OLYMPIUM_STORAGE_FORCE:-0}" != 1 ] && [ ! -d /run/live ]; then
+		say "not a live Olympium boot (no /run/live); nothing to do"
+		return 0
+	fi
+
+	local want
+	want=$(cmdline_value olympium.data || true)
+	if [ "$want" = none ]; then
+		say "disabled by olympium.data=none"
+		write_status mode=none "reason=disabled"
+		return 0
+	fi
+	if mountpoint -q "$DATA" 2>/dev/null; then
+		say "$DATA is already mounted"
+		return 0
+	fi
+
+	[ "$DRY" = 1 ] || udevadm settle --timeout=30 2>/dev/null || true
+
+	local dev="" fmt=0 how=""
+	if dev=$(find_labelled); then
+		how=label
+	elif [ -n "$want" ] && [ "$want" != auto ]; then
+		dev=$want
+		if [ ! -b "$dev" ]; then
+			say "olympium.data=$dev is not a block device"
+			write_status mode=none "reason=missing-device" "device=$dev"
+			return 0
+		fi
+		how=cmdline
+		if is_blank "$dev"; then
+			fmt=1
+		elif [ "$(cmdline_value olympium.datafmt || true)" = 1 ]; then
+			fmt=1
+		elif ! blkid -p -o value -s TYPE "$dev" 2>/dev/null | grep -q '^ext[234]$'; then
+			say "$dev holds data and is not ext4; not touching it (add olympium.datafmt=1 to erase it)"
+			write_status mode=none "reason=not-blank" "device=$dev"
+			return 0
+		fi
+	elif dev=$(find_blank_disk); then
+		how=blank
+		fmt=1
+	else
+		say "no data disk found. Attach a blank virtual disk of at least 8 GiB, or one labelled $LABEL."
+		say "Without one the RAM overlay is all the space there is."
+		write_status mode=none "reason=no-disk"
+		return 0
+	fi
+
+	if [ "$fmt" = 1 ]; then
+		say "formatting $dev ext4 ($LABEL)"
+		if ! act mkfs.ext4 -q -F -L "$LABEL" -m 0 -E lazy_itable_init=1,lazy_journal_init=1 "$dev"; then
+			say "mkfs.ext4 failed on $dev"
+			write_status mode=none "reason=mkfs-failed" "device=$dev"
+			return 0
+		fi
+	fi
+
+	act install -d -m 0755 "$DATA"
+	if ! act mount -t ext4 -o noatime "$dev" "$DATA"; then
+		say "could not mount $dev"
+		write_status mode=none "reason=mount-failed" "device=$dev"
+		return 0
+	fi
+	say "using $dev ($how) at $DATA"
+
+	mount_overlay_state
+
+	act install -d -m 1777 "$DATA/vartmp"
+	if ! mountpoint -q /var/tmp 2>/dev/null; then
+		act mount --bind "$DATA/vartmp" /var/tmp
+	fi
+	# Darling cannot keep its prefix on an overlay (/root and /var/lib/olympium both
+	# are); a real ext4 directory works. olympium-darling-prefix puts each user's
+	# prefix in $DATA/darling/u<UID>/prefix, so every user must be able to make theirs.
+	act install -d -m 1777 "$DATA/darling"
+	act chmod 1777 "$DATA/darling"
+
+	local size free
+	size=$(df -B1 --output=size "$DATA" 2>/dev/null | tail -n 1 | tr -d ' ')
+	free=$(df -B1 --output=avail "$DATA" 2>/dev/null | tail -n 1 | tr -d ' ')
+	write_status mode=disk "device=$dev" "how=$how" "mount=$DATA" "size_bytes=${size:-0}" "free_bytes=${free:-0}"
+	return 0
+}
+
+main "$@"

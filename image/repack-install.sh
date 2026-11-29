@@ -1,9 +1,25 @@
 #!/bin/bash
 # Refresh an existing rootfs with dev-install and the Desk Note package,
 # then pack a new ISO. Does not remove older artifact trees.
+#
+# amd64 defaults: Wine and Darling are installed (OLYMPIUM_WINE=0 /
+# OLYMPIUM_DARLING=0 skip them), the data-disk service is installed, and the
+# Android and OpenHarmony runtimes are packed as live/*.squashfs layers
+# (OLYMPIUM_PACK_ANDROID=0 / OLYMPIUM_PACK_OPENHARMONY=0 skip them).
 set -euo pipefail
 ARCH=${1:?amd64|arm64|i386}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+if [ "$ARCH" = amd64 ]; then
+	: "${OLYMPIUM_WINE:=1}"
+	: "${OLYMPIUM_DARLING:=1}"
+else
+	: "${OLYMPIUM_WINE:=0}"
+	: "${OLYMPIUM_DARLING:=0}"
+fi
+# shellcheck source=image/stage-layers.sh
+. "$REPO/image/stage-layers.sh"
+# shellcheck source=image/stage-samples.sh
+. "$REPO/image/stage-samples.sh"
 ROOT=/var/tmp/dev-live/rootfs-$ARCH
 WORK=/var/tmp/dev-live/iso-$ARCH-install
 OUT=$REPO/build/dev-live-$ARCH-install.iso
@@ -57,22 +73,8 @@ if { [ ! -x "$ROOT/usr/bin/7z" ] && [ ! -x "$ROOT/usr/bin/7zz" ]; } || [ ! -x "$
 		7zip cpio librsvg2-common rpm rpm2cpio
 	umount_chroot
 fi
-# Mac samples for the boot test: a disk image and an installer package that
-# desktop/mac-fixtures.py writes byte by byte. Nothing in them is Apple's.
-macfx=$(mktemp -d)
-python3 "$REPO/desktop/mac-fixtures.py" "$macfx" >/dev/null
-install -m 644 "$macfx/DeskMac.dmg" "$macfx/DeskMac.pkg" "$ROOT/usr/share/olympium/samples/"
-# With a staged Darling, one more: a disk image around a real Mach-O program,
-# Darling's own build of echo, so the boot test can start a Mac program.
-DARLING_STAGE=${DARLING_OUT:-/var/tmp/darling-out}
+# Mac samples are staged after Darling is installed (stage_mac_samples below).
 rm -f "$ROOT/usr/share/olympium/samples/DeskEcho.dmg"
-if [ "${OLYMPIUM_DARLING:-0}" = 1 ] && [ "$ARCH" = amd64 ] \
-		&& [ -f "$DARLING_STAGE/usr/local/libexec/darling/bin/echo" ]; then
-	python3 "$REPO/desktop/mac-fixtures.py" --wrap \
-		"$DARLING_STAGE/usr/local/libexec/darling/bin/echo" "Desk Echo" "$macfx/DeskEcho.dmg"
-	install -m 644 "$macfx/DeskEcho.dmg" "$ROOT/usr/share/olympium/samples/"
-fi
-rm -rf "$macfx"
 install -m 644 "$REPO/image/hello.note" "$ROOT/usr/share/olympium/samples/hello.note"
 install -m 644 "$REPO/image/hello.note" "$ROOT/usr/share/olympium/samples/hello.dnote"
 rm -rf "$ROOT/tmp/desktop"
@@ -90,14 +92,7 @@ if [ "$ARCH" = amd64 ]; then
 	install -m 755 "$REPO/desktop/olympium-run" "$REPO/desktop/olympium-testapp" "$ROOT/usr/bin/"
 	install -m 755 "$REPO/desktop/olympium-run" "$ROOT/usr/libexec/dev-desktop/olympium-run"
 	sh "$REPO/image/build-sample-deb.sh" "$ROOT" "$REPO/desktop"
-	if [ -x /usr/bin/x86_64-w64-mingw32-gcc ]; then
-		x86_64-w64-mingw32-gcc -mwindows -O2 -o "$ROOT/usr/share/olympium/samples/desk-win.exe" \
-			"$REPO/desktop/desk-win.c"
-	fi
-	if [ -x /usr/bin/i686-w64-mingw32-gcc ]; then
-		i686-w64-mingw32-gcc -mwindows -O2 -o "$ROOT/usr/share/olympium/samples/desk-win32.exe" \
-			"$REPO/desktop/desk-win.c"
-	fi
+	stage_win_samples "$ROOT" "$ARCH"
 	if [ -x /usr/bin/rpmbuild ]; then
 		top=$(mktemp -d)
 		mkdir -p "$top/SOURCES" "$top/SPECS" "$top/BUILD" "$top/RPMS" "$top/BUILDROOT"
@@ -155,12 +150,16 @@ if [ "${OLYMPIUM_DARLING:-0}" = 1 ] && [ "$ARCH" = amd64 ]; then
 	bash "$REPO/image/install-darling.sh" "$ROOT"
 	umount_chroot
 fi
+stage_mac_samples "$ROOT" "$ARCH"
 # A prefix built now is one the first Windows program does not wait for.
 # amd64 and i386 roots run natively on an x86_64 builder. An arm64 root
 # would run wineboot under qemu-user, which was not tried.
-if [ "$ARCH" != arm64 ] && [ -x "$ROOT/usr/bin/wineboot" ]; then
+# /usr/bin/wineboot is a symlink into /etc/alternatives, so ask the root, not the host.
+if [ "$ARCH" != arm64 ]; then
 	mount_chroot
-	bash "$REPO/image/wine-prefix.sh" "$ROOT"
+	if chroot "$ROOT" test -x /usr/bin/wineboot; then
+		bash "$REPO/image/wine-prefix.sh" "$ROOT"
+	fi
 	umount_chroot
 fi
 # Install dotnet-runtime-8.0, scrcpy, slim OpenHarmony local SDK layout, and unified dragon icons.
@@ -169,6 +168,8 @@ DEBIAN_FRONTEND=noninteractive chroot "$ROOT" apt-get update
 DEBIAN_FRONTEND=noninteractive chroot "$ROOT" apt-get install -y --no-install-recommends dotnet-runtime-8.0
 bash "$REPO/image/stage-mobile-slim.sh" "$ROOT" "$ARCH"
 umount_chroot
+install_mobile_hooks "$ROOT" "$ARCH"
+install_storage "$ROOT"
 make -C "$REPO/vbnet" build
 bash "$REPO/vbnet/install-shims.sh" "$ROOT" "$REPO/vbnet/out"
 install -D -m 644 "$REPO/image/olympium-wine.binfmt.conf" "$ROOT/etc/binfmt.d/olympium-wine.conf"
@@ -183,6 +184,12 @@ fi
 if [ -f "$REPO/desktop/libolympium-native.so" ]; then
 	install -D -m 755 "$REPO/desktop/libolympium-native.so" "$ROOT/usr/lib/olympium/libolympium-native.so"
 fi
+# Android and OpenHarmony runtime layers (amd64): unpack, then check the libraries.
+stage_mobile_layers "$ARCH"
+stage_oh_samples "$ROOT" "$ARCH"
+mount_chroot
+check_mobile_libs "$ROOT" "$ARCH"
+umount_chroot
 for mnt in proc sys dev/pts dev run; do
 	if mountpoint -q "$ROOT/$mnt"; then
 		umount -l "$ROOT/$mnt" || true
@@ -194,6 +201,7 @@ bcj=x86
 [ "$ARCH" = arm64 ] && bcj=arm
 mksquashfs "$ROOT" "$WORK/live/filesystem.squashfs" -comp xz -b 1M -Xbcj "$bcj" -noappend \
 	-e var/cache/apt/archives var/lib/apt/lists tmp
+pack_mobile_layers "$ARCH" "$WORK/live"
 cat > "$WORK/boot/grub/grub.cfg" <<'EOF'
 set timeout=4
 set default=0
@@ -213,16 +221,20 @@ menuentry "Olympium, contrast" {
 	linux /boot/vmlinuz boot=live quiet console=ttyS0,115200 console=tty0 olympium.contrast=1
 	initrd /boot/initrd.img
 }
+menuentry "Olympium, no KVM (Android runs, very slowly)" {
+	linux /boot/vmlinuz boot=live quiet console=ttyS0,115200 console=tty0 olympium.androidtcg=1
+	initrd /boot/initrd.img
+}
 EOF
 mkdir -p "$REPO/build"
 if [ "$ARCH" = amd64 ]; then
-	grub-mkrescue -o "$OUT" "$WORK" -- -volid OLYMPIUM
+	grub-mkrescue -o "$OUT" "$WORK" -volid OLYMPIUM -iso-level 3
 else
 	mount_chroot
 	rm -rf "$ROOT/tmp/iso" "$ROOT/tmp/dev-live-install.iso"
 	mkdir -p "$ROOT/tmp/iso"
 	cp -a "$WORK/." "$ROOT/tmp/iso/"
-	chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-install.iso /tmp/iso -- -volid OLYMPIUM
+	chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-install.iso /tmp/iso -volid OLYMPIUM
 	cp "$ROOT/tmp/dev-live-install.iso" "$OUT"
 	rm -rf "$ROOT/tmp/iso" "$ROOT/tmp/dev-live-install.iso"
 	umount_chroot

@@ -67,15 +67,45 @@ Namespace Olympium
             Return False
         End Function
 
+        Private Function EnvInt(name As String, fallback As Integer) As Integer
+            Dim v = Environment.GetEnvironmentVariable(name)
+            Dim n As Integer
+            If Not String.IsNullOrEmpty(v) AndAlso Integer.TryParse(v, n) Then Return Math.Clamp(n, 0, 86400)
+            Return fallback
+        End Function
+
+        Public Function WineBinary() As String
+            Dim forced = Environment.GetEnvironmentVariable("OLYMPIUM_WINE_BIN")
+            If Not String.IsNullOrEmpty(forced) AndAlso IsExecutable(forced) Then Return forced
+            Return If(IsExecutable("/usr/bin/wine"), "/usr/bin/wine", FindInPath("wine"))
+        End Function
+
+        Private Function WineserverBinary() As String
+            Dim forced = Environment.GetEnvironmentVariable("OLYMPIUM_WINESERVER_BIN")
+            If Not String.IsNullOrEmpty(forced) AndAlso IsExecutable(forced) Then Return forced
+            Return If(IsExecutable("/usr/bin/wineserver"), "/usr/bin/wineserver", FindInPath("wineserver"))
+        End Function
+
+        ' A prefix Wine can start a program in: its registry and the Windows
+        ' directory tree exist. "wine: could not open working directory
+        ' C:\windows\system32\" is what a program in an empty or half-built prefix
+        ' prints, because that is the directory Wine starts it in.
+        Public Function PrefixReady(prefix As String) As Boolean
+            Return File.Exists(Path.Combine(prefix, "system.reg")) AndAlso
+                   File.Exists(Path.Combine(prefix, "user.reg")) AndAlso
+                   Directory.Exists(Path.Combine(prefix, "drive_c", "windows", "system32"))
+        End Function
+
         Public Function PreparePrefix(prefix As String, ByRef elapsedMs As Long) As String
             Dim sw = Stopwatch.StartNew()
             elapsedMs = 0
-            If File.Exists(Path.Combine(prefix, "system.reg")) Then
+            If PrefixReady(prefix) Then
                 Return "existing"
             End If
             Dim tpl = EnvOr("OLYMPIUM_WINE_TEMPLATE", "/usr/lib/olympium/wine-prefix")
             Dim prefixNonEmpty = Directory.Exists(prefix) AndAlso Directory.GetFileSystemEntries(prefix).Length > 0
-            If Not File.Exists(Path.Combine(tpl, "system.reg")) OrElse prefixNonEmpty Then
+            If Not PrefixReady(tpl) OrElse prefixNonEmpty Then
+                ' No template, or a half-built prefix that wineboot will repair.
                 Directory.CreateDirectory(prefix)
                 Return "fresh"
             End If
@@ -84,7 +114,7 @@ Namespace Olympium
             Dim parent = Path.GetDirectoryName(prefix)
             If Not String.IsNullOrEmpty(parent) Then Directory.CreateDirectory(parent)
             Directory.CreateDirectory(tmp)
-            Dim cp = RunCmd({"/bin/cp", "-a", "--reflink=auto", tpl & "/.", tmp}, 180)
+            Dim cp = RunCmd({"/bin/cp", "-a", "--reflink=auto", tpl & "/.", tmp}, 600)
             If cp.ExitCode = 0 Then
                 Try
                     If Directory.Exists(prefix) Then Directory.Delete(prefix, False)
@@ -100,14 +130,57 @@ Namespace Olympium
             Return "fresh"
         End Function
 
+        ' Runs a command with stdout and stderr in a log file and no pipe to this
+        ' process. Wine's server daemonizes and keeps inherited descriptors open; a
+        ' pipe would then never reach end-of-file and the caller would hang.
+        Private Function RunLogged(argv As IList(Of String), timeoutSec As Integer,
+                                   env As IDictionary(Of String, String), logPath As String) As CmdResult
+            Dim words As New List(Of String) From {"/bin/sh", "-c", "log=$1; shift; exec ""$@"" </dev/null >>""$log"" 2>&1", "olympium-wine", logPath}
+            words.AddRange(argv)
+            Return RunCmd(words, timeoutSec, env, "/")
+        End Function
+
+        Public Function WineLogPath(name As String) As String
+            Dim dir = DeskRoot()
+            Try
+                Directory.CreateDirectory(dir)
+                If FreeBytes(dir) >= 0 AndAlso FreeBytes(dir) < 1024 * 1024 Then dir = "/tmp"
+            Catch
+                dir = "/tmp"
+            End Try
+            Return Path.Combine(dir, name)
+        End Function
+
+        ' Builds or repairs the prefix with wineboot and waits for the server to
+        ' finish writing it. Returns False when no usable prefix exists after that.
+        Public Function EnsurePrefixInitialised(prefix As String, env As IDictionary(Of String, String), ByRef detail As String) As Boolean
+            detail = ""
+            If PrefixReady(prefix) Then Return True
+            Dim wine = WineBinary()
+            If String.IsNullOrEmpty(wine) Then
+                detail = "Wine is not installed"
+                Return False
+            End If
+            Dim log = WineLogPath("wine-init.log")
+            Dim boot = RunLogged({wine, "wineboot", "--init"}, EnvInt("OLYMPIUM_WINE_INIT_TIMEOUT", 300), env, log)
+            Dim ws = WineserverBinary()
+            If Not String.IsNullOrEmpty(ws) Then
+                RunLogged({ws, "-w"}, 120, env, log)
+            End If
+            If PrefixReady(prefix) Then Return True
+            detail = If(boot.TimedOut, "wineboot timed out", $"wineboot exited {boot.ExitCode}") & $" and {prefix} has no usable Windows directory. Log: {log}"
+            Return False
+        End Function
+
         Public Sub KeepWineServer(prefix As String, seconds As Integer)
-            If seconds <= 0 OrElse Not IsExecutable("/usr/bin/wineserver") Then Return
+            Dim ws = WineserverBinary()
+            If seconds <= 0 OrElse String.IsNullOrEmpty(ws) Then Return
             Dim env As New Dictionary(Of String, String) From {
                 {"WINEPREFIX", prefix},
                 {"WINEDLLOVERRIDES", "mscoree,mshtml="},
                 {"WINEDEBUG", "-all"}
             }
-            RunCmd({"/usr/bin/wineserver", $"-p{seconds}"}, 15, env)
+            RunLogged({ws, $"-p{seconds}"}, 20, env, "/dev/null")
         End Sub
 
         Public Sub EnsureExchangeDrive(prefix As String, state As String)
@@ -214,12 +287,48 @@ Namespace Olympium
             End Try
         End Sub
 
+        ' True when this Wine can draw through Wayland (winewayland.drv) itself.
+        Public Function HasWineWayland() As Boolean
+            Dim forced = Environment.GetEnvironmentVariable("OLYMPIUM_WINE_WAYLAND")
+            If forced = "0" Then Return False
+            If forced = "1" Then Return True
+            For Each root In {"/usr/lib/x86_64-linux-gnu/wine", "/usr/lib/aarch64-linux-gnu/wine", "/usr/lib/wine", "/usr/lib/i386-linux-gnu/wine"}
+                Try
+                    If Directory.Exists(root) AndAlso Directory.EnumerateFiles(root, "winewayland.*", SearchOption.AllDirectories).Any() Then Return True
+                Catch
+                End Try
+            Next
+            Return False
+        End Function
+
+        ' Wine starts a program in the caller's directory. A caller whose directory
+        ' is gone or unreadable (a binfmt_misc exec from a deleted folder, a
+        ' service with no cwd) must not decide where the program starts.
+        Public Function ChooseWorkDir(exePath As String) As String
+            Dim forced = Environment.GetEnvironmentVariable("OLYMPIUM_WINE_CWD")
+            If Not String.IsNullOrEmpty(forced) AndAlso forced.StartsWith("/") AndAlso Directory.Exists(forced) Then Return forced
+            Try
+                Dim cwd = Directory.GetCurrentDirectory()
+                If forced <> "exe" AndAlso cwd <> "/" AndAlso Directory.Exists(cwd) AndAlso NativeBridge.access(cwd, NativeBridge.X_OK Or NativeBridge.R_OK) = 0 Then
+                    Return cwd
+                End If
+            Catch
+            End Try
+            Try
+                Dim d = Path.GetDirectoryName(Path.GetFullPath(exePath))
+                If Not String.IsNullOrEmpty(d) AndAlso Directory.Exists(d) AndAlso NativeBridge.access(d, NativeBridge.X_OK Or NativeBridge.R_OK) = 0 Then Return d
+            Catch
+            End Try
+            Return "/"
+        End Function
+
         Public Function LaunchExe(exePath As String, extraArgs As String(), Optional emitMarks As Boolean = False) As Integer
             If String.IsNullOrEmpty(exePath) OrElse Not File.Exists(exePath) Then
                 Console.Error.WriteLine($"olympium-wine-exec: file not found: {exePath}")
                 Return 1
             End If
-            Dim wineBin = If(IsExecutable("/usr/bin/wine"), "/usr/bin/wine", FindInPath("wine"))
+            exePath = Path.GetFullPath(exePath)
+            Dim wineBin = WineBinary()
             If String.IsNullOrEmpty(wineBin) Then
                 Console.Error.WriteLine("olympium-wine-exec: Wine is not installed on this system.")
                 Return 3
@@ -234,9 +343,16 @@ Namespace Olympium
                 End If
             End If
 
-            Dim xdisplay = FindXDisplay()
-            If String.IsNullOrEmpty(xdisplay) Then
-                Console.Error.WriteLine($"olympium-wine-exec: {exePath} was not started. No Xwayland display is running.")
+            ' --- display: Xwayland through the compositor, else Wine's own Wayland driver ---
+            Dim isGui = exePath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) OrElse ReadPeSubsystem(exePath) <> 3
+            Dim wlDir = "", wlName = ""
+            Dim haveWayland = FindWaylandSocket(wlDir, wlName)
+            Dim xwait = EnvInt("OLYMPIUM_WINE_XWAIT", If(haveWayland, 20, 0))
+            Dim xdisplay = WaitForXDisplay(xwait)
+            Dim useWineWayland = False
+            If String.IsNullOrEmpty(xdisplay) AndAlso haveWayland AndAlso HasWineWayland() Then useWineWayland = True
+            If String.IsNullOrEmpty(xdisplay) AndAlso Not useWineWayland AndAlso isGui Then
+                Console.Error.WriteLine($"olympium-wine-exec: {exePath} was not started. No Xwayland display is running and this Wine has no Wayland driver.")
                 Return 3
             End If
 
@@ -244,14 +360,41 @@ Namespace Olympium
             Dim t0 = Environment.TickCount64
             Dim prefixMs As Long = 0
             Dim state = PreparePrefix(prefix, prefixMs)
+
+            Dim env As New Dictionary(Of String, String) From {
+                {"WINEPREFIX", prefix},
+                {"WINEDLLOVERRIDES", If(useWineWayland, "mscoree,mshtml=;winex11.drv=d", "mscoree,mshtml=")},
+                {"WINEDEBUG", EnvOr("WINEDEBUG", "-all")},
+                {"WINEARCH", Nothing}
+            }
+            If String.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOME")) Then
+                env("HOME") = If(NativeBridge.geteuid() = 0, "/root", "/tmp")
+            End If
+            If Not String.IsNullOrEmpty(xdisplay) Then
+                env("DISPLAY") = xdisplay
+            Else
+                env("DISPLAY") = Nothing
+            End If
+            If haveWayland Then
+                env("WAYLAND_DISPLAY") = wlName
+                env("XDG_RUNTIME_DIR") = wlDir
+            End If
+
+            ' The prefix must be complete before anything else uses it: a server
+            ' started first in an empty prefix leaves Wine without a Windows directory.
+            Dim initDetail = ""
+            Dim initWatch = Stopwatch.StartNew()
+            If Not EnsurePrefixInitialised(prefix, env, initDetail) Then
+                Console.Error.WriteLine($"olympium-wine-exec: {exePath} was not started. The Wine prefix could not be built: {initDetail}")
+                Return 4
+            End If
+            If state = "fresh" Then
+                state = "built"
+                prefixMs = initWatch.ElapsedMilliseconds
+            End If
             EnsureExchangeDrive(prefix, state)
 
-            Dim idleSec = 60
-            Dim idleEnv = Environment.GetEnvironmentVariable("OLYMPIUM_WINE_IDLE")
-            If Not String.IsNullOrEmpty(idleEnv) Then
-                Dim parsed As Integer
-                If Integer.TryParse(idleEnv, parsed) Then idleSec = Math.Clamp(parsed, 0, 86400)
-            End If
+            Dim idleSec = EnvInt("OLYMPIUM_WINE_IDLE", 60)
             Dim t1 = Environment.TickCount64
             KeepWineServer(prefix, idleSec)
             Dim t2 = Environment.TickCount64
@@ -275,12 +418,6 @@ Namespace Olympium
                 End Try
             End If
 
-            Dim env As New Dictionary(Of String, String) From {
-                {"DISPLAY", xdisplay},
-                {"WINEPREFIX", prefix},
-                {"WINEDLLOVERRIDES", "mscoree,mshtml="},
-                {"WINEDEBUG", EnvOr("WINEDEBUG", "-all")}
-            }
             Dim argv As New List(Of String)()
             Dim host = UnameMachine()
             If (host = "aarch64" OrElse host = "arm64") AndAlso (machine = &H8664US OrElse machine = &H14CUS) Then
@@ -307,7 +444,7 @@ Namespace Olympium
                 Next
             End If
 
-            Dim rc = RunPassthrough(argv, env)
+            Dim rc = RunPassthrough(argv, env, ChooseWorkDir(exePath))
             SyncInstalledShortcuts(prefix)
             Return rc
         End Function

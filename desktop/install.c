@@ -73,10 +73,24 @@ static void mkdir_p(const char *path) {
 	mkdir(buf, 0755);
 }
 
+/* On an Olympium system the session's state directory is the one every tool
+ * uses, whether or not OLYMPIUM_DESK_HOME was exported (console, ssh,
+ * binfmt_misc). Otherwise a second, empty state lands in the home folder,
+ * which on a live boot is the small RAM overlay. */
+#define SESSION_DESK_ROOT "/var/lib/olympium/desk"
+
+static int session_desk_usable(void) {
+	return access(SESSION_DESK_ROOT, W_OK) == 0;
+}
+
 static void desk_root(char *out, size_t n) {
 	const char *env = getenv("OLYMPIUM_DESK_HOME");
 	if (env != NULL && env[0] != '\0') {
 		snprintf(out, n, "%s", env);
+		return;
+	}
+	if (session_desk_usable()) {
+		snprintf(out, n, "%s", SESSION_DESK_ROOT);
 		return;
 	}
 	const char *home = getenv("HOME");
@@ -90,6 +104,10 @@ static void apps_dir(char *out, size_t n) {
 	const char *env = getenv("OLYMPIUM_DESK_HOME");
 	if (env != NULL && env[0] != '\0') {
 		snprintf(out, n, "%s/applications", env);
+		return;
+	}
+	if (session_desk_usable()) {
+		snprintf(out, n, "%s/applications", SESSION_DESK_ROOT);
 		return;
 	}
 	const char *home = getenv("HOME");

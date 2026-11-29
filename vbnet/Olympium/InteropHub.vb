@@ -31,8 +31,20 @@ Namespace Olympium
             End Get
         End Property
 
+        ' On an Olympium system the bulky, shared state lives under the desktop's
+        ' state directory (on the data disk when there is one), not in the home
+        ' folder, which on a live boot is the small RAM overlay.
+        Private Function SessionBased() As Boolean
+            Return Not String.IsNullOrEmpty(Environment.GetEnvironmentVariable("OLYMPIUM_DESK_HOME")) OrElse
+                   DeskRoot().StartsWith(SessionDeskRoot, StringComparison.Ordinal)
+        End Function
+
+        ' The one shared folder: drive S: in the Wine prefix, /sdcard/OlympiumShared in Android.
         Public ReadOnly Property SharedDir As String
             Get
+                Dim forced = Environment.GetEnvironmentVariable("OLYMPIUM_SHARED_DIR")
+                If Not String.IsNullOrEmpty(forced) Then Return forced
+                If SessionBased() Then Return Path.Combine(DeskRoot(), "exchange")
                 Dim home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
                 Return Path.Combine(home, "OlympiumShared")
             End Get
@@ -40,6 +52,7 @@ Namespace Olympium
 
         Public ReadOnly Property WidgetsFeedPath As String
             Get
+                If SessionBased() Then Return Path.Combine(DeskRoot(), "widgets", "feed.json")
                 Dim home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
                 Return Path.Combine(home, ".local", "share", "olympium", "widgets", "feed.json")
             End Get
@@ -107,16 +120,20 @@ Namespace Olympium
             Directory.CreateDirectory(SharedDir)
             ' Mirror into Wine drive S: if Wine prefix exists
             Dim home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            Dim wineDosDevices = Path.Combine(home, ".local", "share", "olympium", "wineprefix", "dosdevices")
-            If Directory.Exists(wineDosDevices) Then
-                Dim sDrive = Path.Combine(wineDosDevices, "s:")
-                If Not Directory.Exists(sDrive) AndAlso Not File.Exists(sDrive) Then
-                    Try
-                        File.CreateSymbolicLink(sDrive, SharedDir)
-                    Catch
-                    End Try
+            For Each wineDosDevices In {
+                Path.Combine(WineAutoRunner.WinePrefixPath(), "dosdevices"),
+                Path.Combine(home, ".local", "share", "olympium", "wineprefix", "dosdevices")
+            }
+                If Directory.Exists(wineDosDevices) Then
+                    Dim sDrive = Path.Combine(wineDosDevices, "s:")
+                    If Not Directory.Exists(sDrive) AndAlso Not File.Exists(sDrive) Then
+                        Try
+                            File.CreateSymbolicLink(sDrive, SharedDir)
+                        Catch
+                        End Try
+                    End If
                 End If
-            End If
+            Next
         End Sub
 
         Public Function ReadHostClipboard() As String
@@ -318,13 +335,16 @@ Namespace Olympium
         End Function
 
         Public Function MicroGStatus() As Dictionary(Of String, Object)
-            Dim microgDir = "/opt/olympium/android/microg"
+            Dim microgDir = AndroidManager.MicroGDir()
             Dim gmscore = File.Exists(Path.Combine(microgDir, "com.google.android.gms.apk"))
             Dim gsf = File.Exists(Path.Combine(microgDir, "com.google.android.gsf.apk"))
+            Dim companion = File.Exists(Path.Combine(microgDir, "com.android.vending.apk"))
             Return New Dictionary(Of String, Object) From {
                 {"ok", True},
                 {"microg_gmscore_bundled", gmscore},
                 {"microg_gsf_bundled", gsf},
+                {"microg_companion_bundled", companion},
+                {"microg_dir", microgDir},
                 {"microg_license", "Apache-2.0"},
                 {"google_play_store_bundled", False},
                 {"show_google_play_guide", GetBoolSetting("show_google_play_guide", True)}
@@ -332,6 +352,23 @@ Namespace Olympium
         End Function
 
         Public Function Run(args As String()) As Integer
+            Try
+                Return RunCore(args)
+            Catch ex As Exception When IsNoSpace(ex)
+                ' A full disk is reported as a result, not as a stack trace.
+                Console.WriteLine(JsonSerializer.Serialize(New Dictionary(Of String, Object) From {
+                    {"ok", False}, {"error", NoSpaceHint()}, {"detail", ex.Message}}, New JsonSerializerOptions With {.WriteIndented = True}))
+                Console.Error.WriteLine("olympium-interop: " & NoSpaceHint())
+                Return 3
+            Catch ex As IOException
+                Console.WriteLine(JsonSerializer.Serialize(New Dictionary(Of String, Object) From {
+                    {"ok", False}, {"error", ex.Message}}, New JsonSerializerOptions With {.WriteIndented = True}))
+                Console.Error.WriteLine("olympium-interop: " & ex.Message)
+                Return 3
+            End Try
+        End Function
+
+        Private Function RunCore(args As String()) As Integer
             Dim cmd = If(args.Length > 0, args(0).ToLowerInvariant(), "status")
             Dim opts As New JsonSerializerOptions With {.WriteIndented = True}
             Select Case cmd

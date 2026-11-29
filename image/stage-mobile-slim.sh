@@ -2,10 +2,13 @@
 # Copyright 2026 Development Desktop contributors
 # SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
 #
-# Stages the SLIM Android (scrcpy + adb + aapt + compat assets) and SLIM
-# OpenHarmony (local SDK hdc + auto-configured runtime descriptor + QEMU)
-# environments into the image root WITHOUT stuffing multi-GB full stock OS
-# images or unnecessary SDK components into the ISO.
+# Stages the host tools of the Android (scrcpy + adb + aapt + compat assets)
+# and OpenHarmony (hdc link + auto-configured runtime descriptor + QEMU)
+# environments into the image root. The multi-GB runtimes themselves (the
+# Android 17 emulator and system image, microG, hdc and the OpenHarmony images)
+# are NOT in the root file system: image/stage-layers.sh packs them as separate
+# squashfs layers (live/olympium-android.squashfs, live/olympium-openharmony.squashfs)
+# that live-boot stacks over the root. This script only supplies what they run on.
 set -euo pipefail
 
 ROOT=${1:?target rootfs directory}
@@ -24,17 +27,20 @@ in_root() {
 #    and qemu-system-x86_64 (for minimal local OpenHarmony / 64-bit guest sessions).
 in_root apt-get update
 if [ "$ARCH" = amd64 ]; then
+	# The second line is what the Android emulator (headless qemu), the pinned
+	# scrcpy/adb and hdc link against, plus curl/e2fsprogs for the first-use
+	# download and the OpenHarmony userdata repair.
 	in_root apt-get install -y --no-install-recommends \
-		aapt adb scrcpy qemu-system-x86 qemu-utils
+		aapt adb scrcpy qemu-system-x86 qemu-utils \
+		libx11-6 libxcb1 libxau6 libxdmcp6 libatomic1 libbsd0 libmd0 libcap2 libusb-1.0-0 \
+		curl ca-certificates e2fsprogs
 else
 	in_root apt-get install -y --no-install-recommends \
 		aapt adb scrcpy
 fi
 
 # 2. Pre-configure local OpenHarmony SDK directory and default runtime layout.
-#    Only the slim Linux toolchain binary (hdc) and open-source microG GmsCore
-#    (Apache-2.0; NO proprietary Google Play Store) are staged — never the
-#    multi-GB full OS images or bloated SDK archives.
+#    The mount points exist in the root; their contents arrive with the layers.
 install -d "$ROOT/opt/olympium/android/microg" \
 	"$ROOT/opt/olympium/openharmony/sdk/toolchains" \
 	"$ROOT/opt/olympium/openharmony/oniro" \

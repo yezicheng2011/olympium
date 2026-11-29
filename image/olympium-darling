@@ -1,0 +1,65 @@
+#!/bin/sh
+# Copyright 2026 Development Desktop contributors
+# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+#
+# olympium-darling-wrapper: installed as /usr/local/bin/darling so that a plain
+# `darling ...` typed in the session
+#   - keeps its prefix off the live overlay (see olympium-darling-prefix), and
+#   - never waits in silence for a container that does not come up: before any command that
+#     needs the container (`shell`, `exec`, a program path) it runs olympium-darling-init,
+#     which starts and checks the container with progress output, a time limit and logged
+#     diagnostics, and fails with a clear message (status 4) instead of hanging.
+# The real program stays at /usr/bin/darling.
+#
+# OLYMPIUM_DARLING_NO_INIT=1 skips the check (OLYMPIUM_DARLING_INIT_DONE=1 is set by
+# olympium-darling-init and olympium-mac-run, which have already done it).
+REAL=${OLYMPIUM_DARLING_REAL:-/usr/bin/darling}
+HELPER=/usr/libexec/dev-desktop/olympium-darling-prefix
+INIT=/usr/libexec/dev-desktop/olympium-darling-init
+
+# darling prints "Cannot detect your home directory!" and stops when HOME is unset.
+if [ -z "${HOME:-}" ]; then
+	HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+	[ -n "$HOME" ] || HOME=/root
+	export HOME
+fi
+if [ -x "$HELPER" ]; then
+	p=$("$HELPER" 2>/dev/null) && [ -n "$p" ] && export DPREFIX="$p"
+fi
+
+case "${1:-}" in
+	""|-h|--help|help|--version|version|shutdown) ;;
+	*)
+		if [ -z "${OLYMPIUM_DARLING_INIT_DONE:-}" ] && [ -z "${OLYMPIUM_DARLING_NO_INIT:-}" ] && [ -x "$INIT" ]; then
+			OLYMPIUM_DARLING_REAL=$REAL "$INIT" || exit $?
+			OLYMPIUM_DARLING_INIT_DONE=1
+			export OLYMPIUM_DARLING_INIT_DONE
+		fi
+		;;
+esac
+
+# Darling's `shell CMD` / `exec` / program relay polls its stdin. A terminal as stdin makes the
+# relay wait for input that never ends the command: the call hangs with no output, and
+# </dev/null breaks the mount-namespace / darlingserver RPC. So a non-interactive call
+# (`shell CMD...`, `exec ...`, a program path) never gets a TTY: it gets a pipe that is
+# held open and never written (an O_RDWR FIFO, unlinked at once, so nothing is left behind).
+# A real terminal stays attached only to an interactive login shell (`darling shell`
+# with no command). A pipe or file the caller already gave is passed through untouched.
+interactive=
+case "${1:-}" in
+	shell) [ "$#" -le 1 ] && interactive=1 ;;
+	"") interactive=1 ;;
+	-h|--help|help|--version|version|shutdown) interactive=1 ;;
+esac
+if [ -z "$interactive" ] && { [ -t 0 ] || [ /proc/self/fd/0 -ef /dev/null ]; }; then
+	sd=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/olympium-darling-stdin.XXXXXX" 2>/dev/null) || sd=
+	if [ -n "$sd" ] && mkfifo -m 600 "$sd/in" 2>/dev/null; then
+		exec 3<>"$sd/in"
+		rm -rf "$sd"
+		exec "$REAL" "$@" <&3 3<&-
+	fi
+	[ -n "$sd" ] && rm -rf "$sd"
+	# No FIFO possible: closed stdin also works with Darling (never /dev/null).
+	exec "$REAL" "$@" <&-
+fi
+exec "$REAL" "$@"

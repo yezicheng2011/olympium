@@ -1,0 +1,15 @@
+[Unit]
+Description=Olympium data disk (large writable area for Wine, Android, interop)
+DefaultDependencies=no
+After=systemd-udev-trigger.service systemd-modules-load.service local-fs.target
+Before=dev-desktop.service multi-user.target
+ConditionPathExists=/usr/libexec/dev-desktop/olympium-storage
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=120
+ExecStart=/usr/libexec/dev-desktop/olympium-storage
+
+[Install]
+WantedBy=multi-user.target

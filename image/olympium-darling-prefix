@@ -1,0 +1,105 @@
+#!/bin/sh
+# Copyright 2026 Development Desktop contributors
+# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+#
+# olympium-darling-prefix: print the Darling prefix (the value of DPREFIX) this
+# user must use, and create its parent directory.
+#
+# Darling's container is an overlay mount whose upper directory is the prefix.
+# The kernel refuses an overlay whose upper directory is itself on an overlay:
+#     overlay: filesystem on /root/.darling not supported as upperdir
+# A live boot keeps / (including /root) and /var/lib/olympium on overlays, so
+# Darling's default of $HOME/.darling can never work there. Darling honors the
+# DPREFIX environment variable ("specifies the location of Darling prefix,
+# defaults to ~/.darling"), so every entry point asks this script for it:
+# /usr/local/bin/darling (the wrapper), olympium-mac-run, and so binfmt_misc.
+#
+# Where the prefix goes:
+#   1. $DPREFIX if the caller set it and it is not on an overlay
+#   2. the ext4 data disk set up by olympium-storage:
+#          /var/lib/olympium-data/darling/u<UID>/prefix
+#      (/var/tmp is a bind mount of the same disk, so it is equally valid)
+#   3. no data disk, but the home directory is on a real file system: Darling's
+#      own default, $HOME/.darling
+#   4. a live system with no data disk: a tmpfs directory under
+#      $XDG_RUNTIME_DIR (or /run). An overlay can sit on tmpfs.
+# Never /root, and never /var/lib/olympium (an overlay on the data disk).
+#
+# Test hooks: OLYMPIUM_DATA_MOUNT, OLYMPIUM_STORAGE_STATE, OLYMPIUM_FSTYPE_CMD.
+set -u
+PATH=$PATH:/usr/sbin:/usr/bin:/sbin:/bin
+
+uid=$(id -u)
+STATE=${OLYMPIUM_STORAGE_STATE:-/run/olympium}
+DATA_DEFAULT=${OLYMPIUM_DATA_MOUNT:-/var/lib/olympium-data}
+
+# File system type of the nearest existing ancestor of $1 ("overlayfs", "ext2/ext3", "tmpfs"...).
+fstype() {
+	p=$1
+	while [ ! -e "$p" ] && [ "$p" != / ] && [ -n "$p" ]; do
+		p=$(dirname "$p")
+	done
+	if [ -n "${OLYMPIUM_FSTYPE_CMD:-}" ]; then
+		"$OLYMPIUM_FSTYPE_CMD" "$p"
+	else
+		stat -f -c %T "$p" 2>/dev/null
+	fi
+}
+is_overlay() {
+	[ "$(fstype "$1")" = overlayfs ]
+}
+
+# A directory $1/u<uid> that only this user can use; $1 itself is shared (1777).
+user_dir() {
+	base=$1
+	mkdir -p "$base" 2>/dev/null || return 1
+	[ -O "$base" ] && chmod 1777 "$base" 2>/dev/null
+	dir=$base/u$uid
+	mkdir -p "$dir" 2>/dev/null || return 1
+	[ -O "$dir" ] || return 1
+	chmod 700 "$dir" 2>/dev/null
+	printf '%s\n' "$dir/prefix"
+}
+
+if [ -n "${DPREFIX:-}" ] && ! is_overlay "$DPREFIX"; then
+	mkdir -p "$(dirname "$DPREFIX")" 2>/dev/null
+	printf '%s\n' "$DPREFIX"
+	exit 0
+fi
+
+data=""
+if [ -r "$STATE/data-dir" ]; then
+	data=$(cat "$STATE/data-dir" 2>/dev/null)
+fi
+if [ -z "$data" ] || [ ! -d "$data" ]; then
+	data=""
+	if [ -d "$DATA_DEFAULT" ] && mountpoint -q "$DATA_DEFAULT" 2>/dev/null; then
+		data=$DATA_DEFAULT
+	fi
+fi
+if [ -n "$data" ] && ! is_overlay "$data"; then
+	if user_dir "$data/darling"; then
+		exit 0
+	fi
+fi
+
+home=${HOME:-}
+if [ -z "$home" ]; then
+	home=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
+fi
+if [ -n "$home" ] && [ -z "${DPREFIX:-}" ] && ! is_overlay "$home"; then
+	printf '%s\n' "$home/.darling"
+	exit 0
+fi
+
+# /var/tmp is on the data disk when there is one (handled above); on a bare
+# live system it is an overlay too, so use tmpfs.
+if ! is_overlay /var/tmp && [ -w /var/tmp ]; then
+	user_dir /var/tmp/olympium-darling && exit 0
+fi
+for run in "${XDG_RUNTIME_DIR:-}" /run /dev/shm; do
+	[ -n "$run" ] && [ -w "$run" ] || continue
+	user_dir "$run/olympium-darling" && exit 0
+done
+echo "olympium-darling-prefix: no suitable directory for a Darling prefix" >&2
+exit 1

@@ -21,6 +21,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=image/stage-layers.sh
+. "$REPO/image/stage-layers.sh"
 ARCHES=${OLYMPIUM_UNIVERSAL_ARCHES:-"amd64 i386 arm64"}
 WORK=/var/tmp/dev-live/iso-universal
 OUT="$REPO/build/olympium-universal.iso"
@@ -83,6 +85,11 @@ stage_arch_payload() {
 	mksquashfs "$root" "$live_dir/filesystem.squashfs" -comp xz -b 1M -Xbcj "$bcj" -noappend \
 		-e var/cache/apt/archives var/lib/apt/lists tmp
 	ls -lh "$live_dir/filesystem.squashfs"
+	# Android / OpenHarmony runtime layers for the amd64 payload.
+	if [ "$arch" = amd64 ]; then
+		stage_mobile_layers amd64
+		pack_mobile_layers amd64 "$live_dir"
+	fi
 }
 
 for a in $ARCHES; do

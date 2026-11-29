@@ -59,9 +59,15 @@ fi
 
 # 5. Strip unneeded files from any staged mobile runtimes (no Qt emulator GUI,
 #    no Windows/macOS SDK binaries, no non-host QEMU binaries, no test suites).
+# The runtime layers (image/stage-layers.sh) are pruned when they are staged and
+# never sit in the root, so this only applies to a runtime put into the root by
+# hand. The Qt libraries stay unless the headless qemu the emulator starts with
+# -no-window is there to replace them.
 if [ -d "$ROOT/opt/olympium/android/emulator" ]; then
-	rm -rf "$ROOT/opt/olympium/android/emulator/lib64/qt" \
-		"$ROOT/opt/olympium/android/emulator/skins" \
+	if ls "$ROOT"/opt/olympium/android/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless* > /dev/null 2>&1; then
+		rm -rf "$ROOT/opt/olympium/android/emulator/lib64/qt"
+	fi
+	rm -rf "$ROOT/opt/olympium/android/emulator/skins" \
 		"$ROOT/opt/olympium/android/emulator/tests" \
 		"$ROOT/opt/olympium/android/emulator/qemu/linux-x86_64/qemu-system-armel" \
 		"$ROOT/opt/olympium/android/emulator/qemu/linux-x86_64/qemu-system-aarch64"* \

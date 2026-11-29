@@ -3,8 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
 #
 # Builds a live ISO for amd64 or arm64 from Ubuntu 24.04 packages plus the
-# first-party desktop. The image is not Ubuntu. No guest operating-system
-# images are embedded.
+# first-party desktop. The image is not Ubuntu.
+#
+# amd64 also packs the Android 17 + microG runtime and the OpenHarmony runtime
+# (hdc and the Oniro images) as extra squashfs layers beside filesystem.squashfs
+# (image/stage-layers.sh): OLYMPIUM_PACK_ANDROID=0 / OLYMPIUM_PACK_OPENHARMONY=0
+# leave them out. No Windows, macOS or Google Play image is embedded.
 set -euo pipefail
 
 ARCH=${1:-universal}
@@ -18,10 +22,19 @@ case "$ARCH" in
 esac
 ROOT=/var/tmp/dev-live/rootfs-$ARCH
 WORK=/var/tmp/dev-live/iso-$ARCH
+# shellcheck source=image/stage-layers.sh
+. "$REPO/image/stage-layers.sh"
+# shellcheck source=image/stage-samples.sh
+. "$REPO/image/stage-samples.sh"
 MIRROR_AMD64=http://archive.ubuntu.com/ubuntu
 MIRROR_ARM64=http://ports.ubuntu.com/ubuntu-ports
 SUITE=noble
 
+# OLYMPIUM_REFRESH_FS=1 (amd64): the .NET SDK lives in the invoking user's home, so
+# build the VB.NET assembly here, before sudo, and let the refresh below install it.
+if [ "${OLYMPIUM_REFRESH_FS:-0}" = 1 ] && [ "$(id -u)" -ne 0 ]; then
+	make -C "$REPO/vbnet" build
+fi
 if [ "$(id -u)" -ne 0 ]; then
 	exec sudo -E bash "$0" "$@"
 fi
@@ -233,6 +246,9 @@ stage_desktop() {
 		dotnet-runtime-8.0
 	# Slim Android (scrcpy + adb + aapt) and slim OpenHarmony local SDK layout (no bloated full OS images).
 	bash "$REPO/image/stage-mobile-slim.sh" "$ROOT" "$ARCH"
+	install_mobile_hooks "$ROOT" "$ARCH"
+	# The data-disk service: moves Wine, Android and interop state off the RAM overlay.
+	install_storage "$ROOT"
 	# Universal cross-architecture execution (x86/x86_64/arm32/arm64 via qemu-user-static + foreign libc + binfmt_misc).
 	bash "$REPO/image/stage-crossarch.sh" "$ROOT" "$ARCH"
 	# The shell, Files, and Settings are set in the Ubuntu typeface. Without it
@@ -301,7 +317,13 @@ stage_desktop() {
 	# Mac runtime (Darling GUI for Intel x86_64 & Universal2 Mac apps, plus optional M-series ARM64 stage).
 	if [ "${OLYMPIUM_DARLING:-1}" = 1 ] && [ "$ARCH" = amd64 ]; then
 		bash "$REPO/image/install-darling.sh" "$ROOT"
+		if [ ! -x "$ROOT/usr/local/bin/darling" ] && [ ! -x "$ROOT/usr/bin/darling" ]; then
+			echo "darling: OLYMPIUM_DARLING=1 but no darling binary is in $ROOT" >&2
+			exit 1
+		fi
 	fi
+	stage_mac_samples "$ROOT" "$ARCH"
+	stage_win_samples "$ROOT" "$ARCH"
 	install -D -m 644 "$REPO/image/foot.ini" "$ROOT/etc/xdg/foot/foot.ini"
 	install -m 644 "$REPO/image/guest-pins.txt" "$ROOT/usr/share/olympium/guest-pins.txt"
 	install -m 644 "$REPO/image/browser-home.html" "$ROOT/usr/share/olympium/browser-home.html"
@@ -326,7 +348,7 @@ EOF
 		"$REPO/docs/isa-and-abi.md" "$REPO/docs/compatibility-matrix.md" \
 		"$REPO/docs/firmware.md" "$REPO/docs/guest-images.md" \
 		"$REPO/docs/32-bit.md" "$REPO/docs/olympium-integration.md" \
-		"$REPO/docs/drivers.md" \
+		"$REPO/docs/drivers.md" "$REPO/docs/runtime-layers-and-storage.md" \
 		"$ROOT/usr/share/doc/dev-desktop/"
 	cat > "$ROOT/usr/share/doc/dev-desktop/SOURCE" <<'EOF'
 First-party desktop source is licensed under the Apache License, Version 2.0.
@@ -563,7 +585,13 @@ stage_runtime() {
 	fi
 }
 
-pack_iso() {
+# grub-mkrescue already runs "xorriso -as mkisofs": extra arguments go to it as
+# mkisofs options (-volid, -iso-level). A "--" would switch to native xorriso
+# commands, where -iso-level is unknown (xorriso 1.5.6). Do not add "--".
+MKRESCUE_OPTS=(-volid OLYMPIUM -iso-level 3)
+
+# Stage boot files and squashfs layers into $WORK (slow: mksquashfs).
+pack_stage() {
 	# A previous arm64 grub-mkrescue leaves the ISO and a squashfs copy here.
 	# ISO9660 cannot hold a file over 4 GiB, so those copies must not be packed.
 	rm -rf "$ROOT/tmp/iso" "$ROOT/tmp/desktop" "$ROOT/tmp/dev-live-arm64.iso"
@@ -586,6 +614,13 @@ pack_iso() {
 	fi
 	mksquashfs "$ROOT" "$WORK/live/filesystem.squashfs" -comp xz -b 1M -Xbcj "$bcj" -noappend \
 		-e var/cache/apt/archives var/lib/apt/lists
+	# Android and OpenHarmony runtime layers. live-boot stacks every live/*.squashfs.
+	pack_mobile_layers "$ARCH" "$WORK/live"
+}
+
+# Write grub.cfg and make the ISO from an already staged $WORK (fast).
+# OLYMPIUM_PACK_ONLY=1 runs only this, reusing $WORK as it is.
+pack_finish() {
 	cat > "$WORK/boot/grub/grub.cfg" <<'EOF'
 set timeout=4
 set default=0
@@ -605,24 +640,81 @@ menuentry "Olympium, contrast" {
 	linux /boot/vmlinuz boot=live quiet console=ttyS0,115200 console=tty0 olympium.contrast=1
 	initrd /boot/initrd.img
 }
+menuentry "Olympium, no KVM (Android runs, very slowly)" {
+	linux /boot/vmlinuz boot=live quiet console=ttyS0,115200 console=tty0 olympium.androidtcg=1
+	initrd /boot/initrd.img
+}
 EOF
 	local out="$REPO/build/dev-live-${ARCH}.iso"
 	mkdir -p "$REPO/build"
 	if [ "$ARCH" = amd64 ]; then
-		grub-mkrescue -o "$out" "$WORK" -- -volid OLYMPIUM -iso-level 3
+		grub-mkrescue -o "$out" "$WORK" "${MKRESCUE_OPTS[@]}"
 	else
 		# grub-mkrescue inside the arm64 chroot emits an arm64 EFI image.
 		mount_chroot
 		rm -rf "$ROOT/tmp/iso"
 		mkdir -p "$ROOT/tmp/iso"
 		cp -a "$WORK/." "$ROOT/tmp/iso/"
-		chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-arm64.iso /tmp/iso -- -volid OLYMPIUM -iso-level 3
+		chroot "$ROOT" grub-mkrescue -o /tmp/dev-live-arm64.iso /tmp/iso "${MKRESCUE_OPTS[@]}"
 		cp "$ROOT/tmp/dev-live-arm64.iso" "$out"
 		umount_chroot
 	fi
 	sha256sum "$out" | tee "$REPO/build/dev-live-${ARCH}.iso.sha256"
-	ls -lh "$out" "$WORK/live/filesystem.squashfs"
+	ls -lh "$out" "$WORK"/live/*.squashfs
 }
+
+pack_iso() {
+	pack_stage
+	pack_finish
+}
+
+if [ "${OLYMPIUM_PACK_ONLY:-0}" = 1 ]; then
+	# Finish the ISO from the existing work tree; never rebuild or delete it.
+	for f in boot/vmlinuz boot/initrd.img live/filesystem.squashfs; do
+		[ -s "$WORK/$f" ] || { echo "pack-only: missing $WORK/$f" >&2; exit 1; }
+	done
+	if [ "$ARCH" != amd64 ]; then
+		echo "pack-only is amd64 only" >&2; exit 1
+	fi
+	pack_finish
+	exit 0
+fi
+
+# OLYMPIUM_REFRESH_FS=1 refreshes the parts of the root that change when only the
+# first-party tools change (the VB.NET assembly and its shims, the Darling prefix
+# helper and wrapper, olympium-storage), repacks filesystem.squashfs and rebuilds the
+# ISO. Nothing is downloaded or restaged: boot/, the kernel, and live/olympium-*.squashfs
+# (Android, OpenHarmony) in $WORK are reused as they are. The old filesystem.squashfs is
+# replaced only after the new one has been written completely.
+refresh_fs() {
+	if [ "$ARCH" != amd64 ]; then
+		echo "refresh-fs is amd64 only" >&2
+		exit 1
+	fi
+	for f in boot/vmlinuz boot/initrd.img live/filesystem.squashfs; do
+		[ -s "$WORK/$f" ] || { echo "refresh-fs: missing $WORK/$f (run a full build first)" >&2; exit 1; }
+	done
+	[ -x "$ROOT/usr/bin/dotnet" ] || { echo "refresh-fs: $ROOT is not a built root" >&2; exit 1; }
+	[ -f "$REPO/vbnet/out/Olympium.dll" ] || { echo "refresh-fs: $REPO/vbnet/out/Olympium.dll is missing" >&2; exit 1; }
+	install_storage "$ROOT"
+	bash "$REPO/vbnet/install-shims.sh" "$ROOT" "$REPO/vbnet/out"
+	bash "$REPO/image/install-darling-prefix.sh" "$ROOT"
+	install -m 755 "$REPO/image/startup.sh" "$ROOT/usr/libexec/dev-desktop/startup.sh"
+	rm -rf "$ROOT/tmp/iso" "$ROOT/tmp/desktop" "$ROOT/tmp/dev-live-arm64.iso"
+	umount_chroot
+	bash "$REPO/image/slim-rootfs.sh" "$ROOT"
+	rm -f "$WORK/live/filesystem.squashfs.new"
+	mksquashfs "$ROOT" "$WORK/live/filesystem.squashfs.new" -comp xz -b 1M -Xbcj x86 -noappend \
+		-e var/cache/apt/archives var/lib/apt/lists
+	mv -f "$WORK/live/filesystem.squashfs.new" "$WORK/live/filesystem.squashfs"
+	pack_finish
+	echo "REFRESH_FS_OK amd64"
+}
+
+if [ "${OLYMPIUM_REFRESH_FS:-0}" = 1 ]; then
+	refresh_fs
+	exit 0
+fi
 
 bootstrap
 if [ ! -e "$ROOT/usr/bin/foot" ]; then
@@ -674,5 +766,10 @@ if [ "${OLYMPIUM_ROOTFS_ONLY:-0}" = 1 ]; then
 	echo "staged rootfs $ROOT ($ARCH)"
 	exit 0
 fi
+stage_mobile_layers "$ARCH"
+stage_oh_samples "$ROOT" "$ARCH"
+mount_chroot
+check_mobile_libs "$ROOT" "$ARCH"
+umount_chroot
 pack_iso
 echo "built $REPO/build/dev-live-${ARCH}.iso"

@@ -1,0 +1,508 @@
+#!/bin/bash
+# Copyright 2026 Development Desktop contributors
+# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+#
+# olympium-darling-init [--probe | --reset | --diag]
+#
+# Brings Darling's container up and proves it answers, in a bounded, logged way, so a
+# plain `darling shell ...` (or olympium-mac-run) never waits in silence.
+#
+#   (no option)  ensure the container is ready: exit 0 when `darling shell true` works
+#   --probe      only check; never start anything; exit 0 ready / 1 not ready
+#   --reset      stop this prefix's stale darlingserver/launchd first, then ensure
+#   --diag       print the diagnostics file for this prefix and exit
+#
+# Why this exists. /usr/bin/darling blocks with no timeout in two places:
+#   1. after it starts darlingserver ("darling-init") it reads one byte from a pipe and
+#      waits for darlingserver to report that the container is bootstrapped;
+#   2. `darling shell` then polls the shellspawn socket for the command's exit status.
+# If darlingserver is stuck or crashed half way, or launchd never starts shellspawn, the
+# client never returns and prints nothing, and the caller's own timeout is the only end.
+#
+# So the first `darling shell true` runs here as a child that we watch, with a stage:
+#   - stage 0  no darlingserver yet
+#   - stage 1  darlingserver is bootstrapping the container with launchd (the long one)
+#   - stage 2  launchd started shellspawn (its socket exists); darling is not back yet
+# Progress and Darling's own output are printed as they appear. A stuck start is detected
+# (no darlingserver within OLYMPIUM_DARLING_SERVER_TIMEOUT s, 20; no CPU used by darlingserver
+# and its children for OLYMPIUM_DARLING_IDLE_TIMEOUT s, 40; or stage 2 for
+# OLYMPIUM_DARLING_SHELL_TIMEOUT s, 30): its state is recorded, the stale container is
+# stopped and the start is tried again (the pinned build is known to crash on a prefix's
+# very first start about half the time). The whole thing is bounded by
+# OLYMPIUM_DARLING_INIT_TIMEOUT s (120). On failure the prefix, the stage reached, Darling's
+# output, the state of every darling process (wchan, syscall, kernel stack) and the kernel
+# messages are printed, and written in full to a diagnostics file.
+#
+# stdin of the probe is a FIFO nobody writes to: darling's relay loop polls stdin, and
+# </dev/null makes it fail at once while a pipe or terminal that never ends keeps it quiet.
+#
+# Environment: OLYMPIUM_DARLING_CMD ("box64 /usr/bin/darling" style full command),
+# OLYMPIUM_DARLING_REAL, DPREFIX, OLYMPIUM_DARLING_LOG_DIR (default /var/log/olympium).
+# Exit status: 0 ready, 1 (--probe) not ready, 3 Darling not installed, 4 failed to start.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+TAG=olympium-darling-init
+uid=$(id -u)
+TOTAL=${OLYMPIUM_DARLING_INIT_TIMEOUT:-120}
+STALL0=${OLYMPIUM_DARLING_SERVER_TIMEOUT:-20}
+IDLE=${OLYMPIUM_DARLING_IDLE_TIMEOUT:-40}
+STALL2=${OLYMPIUM_DARLING_SHELL_TIMEOUT:-30}
+HELPER=${OLYMPIUM_DARLING_PREFIX_HELPER:-/usr/libexec/dev-desktop/olympium-darling-prefix}
+MAX_STARTS=3
+case $TOTAL in ''|*[!0-9]*) TOTAL=120 ;; esac
+case $STALL0 in ''|*[!0-9]*) STALL0=20 ;; esac
+case $IDLE in ''|*[!0-9]*) IDLE=40 ;; esac
+case $STALL2 in ''|*[!0-9]*) STALL2=30 ;; esac
+
+say() { printf '%s: %s\n' "$TAG" "$*" >&2; }
+
+mode=ensure
+case "${1:-}" in
+	--probe) mode=probe ;;
+	--reset) mode=reset ;;
+	--diag) mode=diag ;;
+	"") ;;
+	*) echo "usage: $TAG [--probe|--reset|--diag]" >&2; exit 2 ;;
+esac
+
+# ---- environment: HOME, prefix, command, logs -----------------------------------------
+if [ -z "${HOME:-}" ]; then
+	HOME=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
+	[ -n "$HOME" ] || HOME=/root
+	export HOME
+fi
+if [ -x "$HELPER" ]; then
+	p=$("$HELPER" 2>/dev/null | tail -n 1)
+	if [ -n "$p" ]; then DPREFIX=$p; fi
+fi
+DPREFIX=${DPREFIX:-$HOME/.darling}
+export DPREFIX
+SOCK=$DPREFIX/var/run/shellspawn.sock
+PIDFILE=$DPREFIX/.init.pid
+
+if [ -n "${OLYMPIUM_DARLING_CMD:-}" ]; then
+	read -r -a DCMD <<<"$OLYMPIUM_DARLING_CMD"
+else
+	real=${OLYMPIUM_DARLING_REAL:-/usr/bin/darling}
+	[ -x "$real" ] || real=/usr/local/bin/darling
+	DCMD=("$real")
+fi
+DBIN=${DCMD[${#DCMD[@]} - 1]}
+
+LOGDIR=${OLYMPIUM_DARLING_LOG_DIR:-/var/log/olympium}
+if ! { mkdir -p "$LOGDIR" 2>/dev/null && [ -w "$LOGDIR" ]; }; then
+	LOGDIR=${XDG_RUNTIME_DIR:-/tmp}/olympium-darling-log-$uid
+	mkdir -p "$LOGDIR" 2>/dev/null && chmod 700 "$LOGDIR" 2>/dev/null
+fi
+OUT=$LOGDIR/darling-init-u$uid.out
+DIAG=$LOGDIR/darling-init-u$uid.diag
+
+if [ "$mode" = diag ]; then
+	if [ -r "$DIAG" ]; then cat "$DIAG"; else echo "$TAG: no diagnostics yet ($DIAG)"; fi
+	exit 0
+fi
+if [ ! -x "$DBIN" ]; then
+	say "Darling is not installed ($DBIN)"
+	exit 3
+fi
+
+# ---- helpers ----------------------------------------------------------------------------
+# Process state letter, or nothing when the process is gone. A zombie counts as gone.
+pstate() {
+	local line
+	read -r line 2>/dev/null <"/proc/$1/stat" || return 1
+	line=${line##*) }
+	printf '%s' "${line%% *}"
+}
+alive() {
+	local s
+	s=$(pstate "$1") || return 1
+	[ -n "$s" ] && [ "$s" != Z ]
+}
+init_pid() {
+	local p
+	[ -r "$PIDFILE" ] || return 1
+	read -r p 2>/dev/null <"$PIDFILE" || return 1
+	case $p in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s' "$p"
+}
+# Is any darlingserver running? (darling starts one per container; it is root's.)
+has_server() {
+	local d comm
+	for d in /proc/[0-9]*; do
+		read -r comm 2>/dev/null <"$d/comm" || continue
+		[ "$comm" = darlingserver ] && return 0
+	done
+	return 1
+}
+# 0 = no darlingserver yet, 1 = darlingserver is bootstrapping the container with launchd,
+# 2 = launchd has started shellspawn (its socket exists) and darling is not back yet.
+# darlingserver reports "ready" to the client only after the container is bootstrapped, so
+# stage 1 is the long one on a first start.
+stage() {
+	if ! has_server; then
+		echo 0
+	elif [ -S "$SOCK" ]; then
+		echo 2
+	else
+		echo 1
+	fi
+}
+stage_text() {
+	case $1 in
+		0) echo "starting darlingserver" ;;
+		1) echo "darlingserver is bootstrapping the container with launchd" ;;
+		2) echo "launchd is up; waiting for the container to report ready" ;;
+	esac
+}
+# CPU ticks used by darlingserver and everything it started.
+server_cpu() {
+	local d comm f line rest total=0 p
+	for d in /proc/[0-9]*; do
+		read -r comm 2>/dev/null <"$d/comm" || continue
+		[ "$comm" = darlingserver ] || continue
+		for p in $(tree_pids "${d#/proc/}"); do
+			read -r line 2>/dev/null <"/proc/$p/stat" || continue
+			rest=${line##*) }
+			set -- $rest
+			total=$((total + ${12:-0} + ${13:-0}))
+		done
+	done
+	echo "$total"
+}
+# Pids of $1 and everything below it.
+tree_pids() {
+	local root=$1 f line rest pid ppid out changed
+	declare -A par=()
+	for f in /proc/[0-9]*/stat; do
+		read -r line 2>/dev/null <"$f" || continue
+		pid=${line%% *}
+		rest=${line##*) }
+		set -- $rest
+		par[$pid]=${2:-0}
+	done
+	out=" $root "
+	changed=1
+	while [ "$changed" = 1 ]; do
+		changed=0
+		for pid in "${!par[@]}"; do
+			case $out in *" $pid "*) continue ;; esac
+			ppid=${par[$pid]}
+			case $out in *" $ppid "*) out="$out$pid "; changed=1 ;; esac
+		done
+	done
+	echo $out
+}
+# Pids of darling-related processes (comm matches), for diagnostics.
+darling_procs() {
+	local d comm
+	for d in /proc/[0-9]*; do
+		read -r comm 2>/dev/null <"$d/comm" || continue
+		case $comm in
+			darling|darlingserver|launchd|shellspawn|mldr|mldr32|vchroot|darling-init) echo "${d#/proc/}" ;;
+		esac
+	done
+}
+# darlingserver processes that belong to this prefix.
+prefix_servers() {
+	local d comm cmd
+	for d in /proc/[0-9]*; do
+		read -r comm 2>/dev/null <"$d/comm" || continue
+		[ "$comm" = darlingserver ] || continue
+		cmd=$(tr '\0' ' ' 2>/dev/null <"$d/cmdline")
+		case $cmd in *"$DPREFIX"*) echo "${d#/proc/}" ;; esac
+	done
+}
+
+reset_container() {
+	local p q
+	say "stopping the stale Darling container for $DPREFIX"
+	OLYMPIUM_DARLING_INIT_DONE=1 timeout -k 3 12 "${DCMD[@]}" shutdown </dev/null >>"$OUT" 2>&1 9>&-
+	if p=$(init_pid); then
+		for q in $(tree_pids "$p"); do kill -KILL "$q" 2>/dev/null; done
+	fi
+	for p in $(prefix_servers); do
+		for q in $(tree_pids "$p"); do kill -KILL "$q" 2>/dev/null; done
+	done
+	sleep 1
+	rm -f "$PIDFILE" "$SOCK" "$DPREFIX/.darlingserver.sock" 2>/dev/null
+}
+
+# Limits the container will inherit. A huge descriptor limit (systemd's "infinity",
+# a container's 1073741816) makes anything that walks the descriptor table spin.
+cap_limits() {
+	local h s
+	h=$(ulimit -Hn)
+	if [ "$h" = unlimited ] || [ "$h" -gt 1048576 ] 2>/dev/null; then ulimit -Hn 1048576 2>/dev/null; fi
+	s=$(ulimit -Sn)
+	if [ "$s" = unlimited ] || [ "$s" -gt 65536 ] 2>/dev/null; then ulimit -Sn 65536 2>/dev/null; fi
+}
+
+collect_diag() {
+	local reason=$1 p f n=0
+	{
+		echo "== $TAG diagnostics $(date -Is)"
+		echo "reason: $reason"
+		echo "command: ${DCMD[*]}   prefix: $DPREFIX   uid: $uid"
+		echo "kernel: $(uname -r)   fs of prefix: $(stat -f -c %T "$(dirname "$DPREFIX")" 2>/dev/null)"
+		echo "darling binary: $(ls -l "$DBIN" 2>&1)"
+		echo "-- stage: $(stage) ($(stage_text "$(stage)"))   init pid: $(init_pid 2>/dev/null)   socket: $([ -S "$SOCK" ] && echo present || echo absent)"
+		echo "-- prefix"
+		ls -la "$DPREFIX" 2>&1 | head -40
+		ls -la "$DPREFIX/var/run" 2>&1 | head -20
+		df -h "$(dirname "$DPREFIX")" 2>&1
+		echo "-- kernel features"
+		grep -E 'overlay|binfmt' /proc/filesystems 2>&1
+		for f in /proc/sys/fs/nr_open /proc/sys/kernel/pid_max /proc/sys/kernel/yama/ptrace_scope \
+			/proc/sys/kernel/unprivileged_userns_clone /proc/sys/user/max_user_namespaces /proc/sys/vm/overcommit_memory; do
+			[ -r "$f" ] && echo "$f = $(cat "$f")"
+		done
+		echo "ulimit -n: soft $(ulimit -Sn) hard $(ulimit -Hn)"
+		free -m 2>&1 | head -3
+		echo "-- darling processes (pid state wchan syscall comm)"
+		for p in $(darling_procs); do
+			echo "$p $(pstate "$p") $(cat "/proc/$p/wchan" 2>/dev/null) [$(cut -c1-60 "/proc/$p/syscall" 2>/dev/null)] $(cat "/proc/$p/comm" 2>/dev/null) fds=$(ls "/proc/$p/fd" 2>/dev/null | wc -l)"
+			cat "/proc/$p/stack" 2>/dev/null | head -8 | sed 's/^/      /'
+		done
+		p=$(init_pid 2>/dev/null) && {
+			echo "-- container mounts (init pid $p)"
+			grep -E 'darling|overlay|proc|shm' "/proc/$p/mountinfo" 2>&1 | cut -c1-200 | head -20
+		}
+		echo "-- darling / darlingserver output"
+		tail -n 60 "$OUT" 2>&1
+		for f in "$DPREFIX"/private/var/log/*.log "$DPREFIX"/private/var/log/*/*.log; do
+			[ -f "$f" ] || continue
+			n=$((n + 1))
+			[ "$n" -gt 4 ] && break
+			echo "-- $f (tail)"
+			tail -n 25 "$f" 2>&1
+		done
+		echo "-- kernel messages"
+		dmesg 2>/dev/null | grep -i -E 'overlay|darling|apparmor|userns|oom|segfault|general protection|trap|audit.*denied' | tail -n 30
+	} >"$DIAG" 2>&1
+}
+
+summarize_failure() {
+	local why=$1 st p
+	st=$(stage)
+	say "Darling's container did not start (prefix $DPREFIX): $why"
+	say "stopped at stage $st: $(stage_text "$st")"
+	if [ -s "$OUT" ]; then
+		say "darling printed:"
+		tail -n 12 "$OUT" | sed "s/^/$TAG:   /" >&2
+	else
+		say "darling printed nothing"
+	fi
+	for p in $(darling_procs); do
+		say "process $p $(cat "/proc/$p/comm" 2>/dev/null): state $(pstate "$p"), waiting in $(cat "/proc/$p/wchan" 2>/dev/null || echo '?')"
+	done
+	case $st in
+		0) say "darling never started darlingserver (or it exited at once): see its output above." ;;
+		1) say "darlingserver is running but never finished bootstrapping the container with launchd: an overlay/proc mount, the launchd exec or launchd itself is stuck (see wchan above)." ;;
+		2) say "launchd started shellspawn (its socket exists) but darlingserver never reported the container ready." ;;
+	esac
+	say "full diagnostics: $DIAG   (olympium-darling-init --diag)"
+	say "stop the stale container with: olympium-darling-init --reset"
+}
+
+# ---- one watched `darling shell true` ---------------------------------------------------
+FIFO=""
+HOLD=""
+CPID=""
+cleanup() {
+	[ -n "$CPID" ] && alive "$CPID" && kill -KILL "$CPID" 2>/dev/null
+	[ -n "$HOLD" ] && kill "$HOLD" 2>/dev/null
+	[ -n "$FIFO" ] && rm -f "$FIFO"
+	CPID=""
+	HOLD=""
+	FIFO=""
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+OFF=0
+show_new_output() {
+	local size
+	size=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
+	if [ "$size" -gt "$OFF" ]; then
+		tail -c +"$((OFF + 1))" "$OUT" | head -n 20 | sed "s/^/$TAG: darling: /" >&2
+		OFF=$size
+	fi
+}
+
+# run_attempt LIMIT: sets ATT_WHY to ok | exit | stall0 | stall1 | stall2 | deadline
+ATT_WHY=""
+ATT_OFF=0
+run_attempt() {
+	local limit=$1 t0=$SECONDS st last=-10 el st_since=$SECONDS prev=-1 cpu=0 cpu_last=-1 cpu_since=$SECONDS
+	ATT_WHY=""
+	ATT_OFF=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
+	FIFO=$LOGDIR/stdin.$$.$RANDOM
+	rm -f "$FIFO"
+	if ! mkfifo -m 600 "$FIFO"; then
+		say "cannot create $FIFO"
+		ATT_WHY=exit
+		return
+	fi
+	( exec sleep $((TOTAL + 60)) >"$FIFO" ) 9>&- &
+	HOLD=$!
+	OLYMPIUM_DARLING_INIT_DONE=1 "${DCMD[@]}" shell true <"$FIFO" >>"$OUT" 2>&1 9>&- &
+	CPID=$!
+	while alive "$CPID"; do
+		el=$((SECONDS - t0))
+		st=$(stage)
+		[ "$st" != "$prev" ] && { prev=$st; st_since=$SECONDS; cpu_since=$SECONDS; }
+		if [ $((el - last)) -ge 5 ]; then
+			last=$el
+			show_new_output
+			[ "$el" -ge 3 ] && say "waiting for Darling's container (${el}s of ${limit}s: $(stage_text "$st"))"
+		fi
+		if [ "$el" -ge "$limit" ]; then ATT_WHY=deadline; break; fi
+		if [ "$st" = 0 ] && [ $((SECONDS - st_since)) -ge "$STALL0" ]; then ATT_WHY=stall0; break; fi
+		if [ "$st" = 1 ] && [ $((el - last)) -eq 0 ]; then
+			cpu=$(server_cpu)
+			if [ "$cpu" -gt $((cpu_last + 5)) ]; then cpu_last=$cpu; cpu_since=$SECONDS; fi
+			if [ $((SECONDS - cpu_since)) -ge "$IDLE" ]; then ATT_WHY=stall1; break; fi
+		fi
+		if [ "$st" = 2 ] && [ $((SECONDS - st_since)) -ge "$STALL2" ]; then ATT_WHY=stall2; break; fi
+		if [ "$el" -lt 3 ]; then sleep 0.2; else sleep 0.5; fi
+	done
+	if [ -z "$ATT_WHY" ]; then
+		wait "$CPID" 2>/dev/null
+		if [ "$?" = 0 ]; then ATT_WHY=ok; else ATT_WHY=exit; fi
+		CPID=""
+	else
+		collect_diag "attempt ended: $ATT_WHY (stage $st after $((SECONDS - t0))s)"
+		kill -KILL "$CPID" 2>/dev/null
+		{ wait "$CPID"; } 2>/dev/null
+		CPID=""
+	fi
+	show_new_output
+	kill "$HOLD" 2>/dev/null
+	rm -f "$FIFO"
+	HOLD=""
+	FIFO=""
+}
+
+# ---- prechecks ---------------------------------------------------------------------------
+: >"$OUT"
+OFF=0
+if [ "$mode" != probe ]; then
+	if ! grep -qw overlay /proc/filesystems 2>/dev/null; then
+		modprobe overlay 2>/dev/null
+		if ! grep -qw overlay /proc/filesystems 2>/dev/null; then
+			say "this kernel has no overlay file system, which Darling's container needs"
+			exit 4
+		fi
+	fi
+	if [ "$DBIN" = /usr/bin/darling ] && [ ! -u "$DBIN" ]; then
+		say "$DBIN is not setuid root, which Darling needs to create its namespaces"
+		exit 4
+	fi
+	if ! mkdir -p "$DPREFIX" 2>/dev/null || [ ! -w "$DPREFIX" ]; then
+		say "the Darling prefix $DPREFIX cannot be created or written"
+		exit 4
+	fi
+	avail=$(df -Pk "$DPREFIX" 2>/dev/null | awk 'NR==2 {print $4}')
+	if [ -n "${avail:-}" ] && [ "$avail" -lt 262144 ] 2>/dev/null; then
+		say "less than 256 MiB free where the Darling prefix lives ($DPREFIX); Darling cannot set it up"
+		exit 4
+	fi
+fi
+cap_limits
+
+# One init at a time per user (binfmt can start several programs at once).
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$LOGDIR/darling-init-u$uid.lock"
+	flock -w "$((TOTAL + 10))" 9 || say "another $TAG is still running; continuing"
+fi
+
+if [ "$mode" = reset ]; then reset_container; fi
+
+# ---- ensure ready ------------------------------------------------------------------------
+T_START=$SECONDS
+deadline=$((SECONDS + TOTAL))
+starts=0
+last_why="no attempt was made"
+
+if [ "$mode" = probe ]; then
+	# Never start a container here, but do not rely on the socket path alone to say
+	# "up": any sign of a running container for this prefix (its darlingserver, the live
+	# init pid, or the shellspawn socket) is followed by a real non-interactive
+	# `darling shell true` with the same held-open FIFO stdin as a start.
+	up=
+	[ -n "$(prefix_servers)" ] && up=1
+	p=$(init_pid) && alive "$p" && up=1
+	[ -S "$SOCK" ] && up=1
+	[ -n "$up" ] || has_server || exit 1
+	run_attempt 25
+	if [ "$ATT_WHY" != ok ]; then
+		say "probe: the container did not answer 'darling shell true' ($ATT_WHY); see $DIAG"
+		exit 1
+	fi
+	exit 0
+fi
+
+# A container that was left booting or hung by an earlier run for a long time is not
+# going to finish: stop it so this run starts clean.
+if p=$(init_pid) && alive "$p" && [ ! -S "$SOCK" ]; then
+	age=$(($(date +%s) - $(stat -c %Y "$PIDFILE" 2>/dev/null || date +%s)))
+	if [ "$age" -gt 300 ]; then
+		say "a Darling container started ${age}s ago never became ready"
+		reset_container
+	fi
+fi
+
+while :; do
+	remaining=$((deadline - SECONDS))
+	if [ "$remaining" -le 0 ]; then last_why="no answer within ${TOTAL}s"; break; fi
+	st0=$(stage)
+	[ "$st0" = 0 ] && starts=$((starts + 1))
+	[ "$st0" = 0 ] && [ "$starts" -eq 1 ] && say "starting Darling's container (prefix $DPREFIX); the first start of a new prefix can take a while"
+	run_attempt "$remaining"
+	case $ATT_WHY in
+		ok)
+			el=$((SECONDS - T_START))
+			if [ "$el" -ge 3 ] || [ "$starts" -gt 0 ]; then
+				say "Darling's container is ready (${el}s, prefix $DPREFIX)"
+			fi
+			exit 0
+			;;
+		exit)
+			# The client gave up. "connecting to shellspawn" with the server up means launchd
+			# has not started shellspawn yet: wait and ask again. Anything else is a crash.
+			if tail -c +"$((ATT_OFF + 1))" "$OUT" | grep -q 'shellspawn' && [ "$(stage)" -ge 1 ]; then
+				last_why="launchd has not started shellspawn yet"
+				sleep 2
+				continue
+			fi
+			last_why="darling exited with an error"
+			if [ "$starts" -ge "$MAX_STARTS" ]; then break; fi
+			collect_diag "darling exited with an error"
+			reset_container
+			;;
+		stall0)
+			last_why="darlingserver did not report ready within ${STALL0}s"
+			if [ "$starts" -ge "$MAX_STARTS" ]; then break; fi
+			reset_container
+			;;
+		stall1)
+			last_why="darlingserver and launchd used no CPU for ${IDLE}s while bootstrapping the container"
+			if [ "$starts" -ge "$MAX_STARTS" ]; then break; fi
+			reset_container
+			;;
+		stall2)
+			last_why="launchd started shellspawn but darling did not return within ${STALL2}s"
+			if [ "$starts" -ge "$MAX_STARTS" ]; then break; fi
+			reset_container
+			;;
+		deadline)
+			last_why="no answer within ${TOTAL}s"
+			break
+			;;
+	esac
+done
+
+collect_diag "gave up: $last_why"
+summarize_failure "$last_why"
+exit 4

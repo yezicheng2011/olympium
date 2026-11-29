@@ -53,7 +53,7 @@ dev-files: files.c macbundle.c macicon.c macho.c sandbox.c macbundle.h macicon.h
 	$(CC) $(CFLAGS) $(LARGE_FILES) -o $@ files.c macbundle.c macicon.c macho.c sandbox.c $(GTK_FLAGS)
 
 dev-settings: settings.c accounts.c accounts.h
-	$(CC) $(CFLAGS) -o $@ settings.c accounts.c $(GTK_FLAGS) -lcrypt
+	$(CC) $(CFLAGS) -o $@ settings.c accounts.c $(GTK_FLAGS) -lcrypt -lm
 
 dev-swatch: swatch.c
 	$(CC) $(CFLAGS) -o $@ swatch.c $(GTK_FLAGS)

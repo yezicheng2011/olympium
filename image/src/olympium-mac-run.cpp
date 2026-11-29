@@ -90,6 +90,21 @@ int main(int argc, char **argv) {
         setenv("HOME", (pw && pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/root", 1);
         home = std::getenv("HOME");
     }
+    {
+        // The prefix must not sit on an overlay (/root and /var/lib/olympium are
+        // overlays on a live boot): the helper picks the data disk. It is the same
+        // rule the VB.NET olympium-mac-run and /usr/local/bin/darling use.
+        FILE *pp = popen("/usr/libexec/dev-desktop/olympium-darling-prefix 2>/dev/null", "r");
+        if (pp) {
+            char line[4096] = {0};
+            if (std::fgets(line, sizeof line, pp)) {
+                std::string v = line;
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
+                if (!v.empty() && v[0] == '/') setenv("DPREFIX", v.c_str(), 1);
+            }
+            pclose(pp);
+        }
+    }
     const char *dprefix = std::getenv("DPREFIX");
     if ((!dprefix || !dprefix[0]) && home && fs_magic_is(home, OVERLAYFS_SUPER_MAGIC_VAL)) {
         uid_t uid = getuid();

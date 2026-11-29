@@ -82,9 +82,8 @@ install_from_official_debs() {
 	in_root apt-get update
 	in_root sh -c 'dpkg -i /tmp/darling-debs/*.deb || apt-get install -f -y --no-install-recommends'
 	rm -rf "$ROOT/tmp/darling-debs"
-	if [ -x "$ROOT/usr/bin/darling" ] && [ ! -e "$ROOT/usr/local/bin/darling" ]; then
-		ln -sfn /usr/bin/darling "$ROOT/usr/local/bin/darling"
-	fi
+	# /usr/local/bin/darling is a wrapper that points DPREFIX at the data disk
+	# (a prefix on the live overlay cannot hold Darling's overlay mount).
 	echo "install-darling: installed official Darling GUI packages v0.1.20260608."
 }
 
@@ -95,6 +94,9 @@ elif [ "${OLYMPIUM_DARLING_DEBS:-1}" = 1 ]; then
 else
 	echo "install-darling: no staged build at $OUT and OLYMPIUM_DARLING_DEBS=0; skipping Darling"
 fi
+
+# The prefix helper and the /usr/local/bin/darling wrapper, for either install path.
+bash "$SCRIPT_DIR/install-darling-prefix.sh" "$ROOT"
 
 # Optional Apple Silicon (M-series / ARM64) Darling build when pre-staged.
 ARM64_OUT=${DARLING_ARM64_OUT:-/var/tmp/darling-arm64-out}

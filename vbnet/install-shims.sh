@@ -31,7 +31,8 @@ EOF
 }
 
 for app in dev-settings dev-files dev-install dev-swatch dev-compat olympium-testapp \
-		driver-report driver-install olympium-activate install-to-disk olympium-interop; do
+		driver-report driver-install olympium-activate install-to-disk olympium-interop \
+		olympium-android olympium-openharmony; do
 	make_shim "$ROOT/usr/bin/$app" "$app"
 done
 

@@ -7,6 +7,13 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/dev-desktop}"
 if [ -x /usr/libexec/dev-desktop/olympium-wine-exec ]; then
 	/usr/libexec/dev-desktop/olympium-wine-exec --register-binfmt >/dev/null 2>&1 || true
 fi
+# Where the large writable state lives (olympium-storage.service sets this up
+# before the session starts). A boot test reads these lines from the session log.
+if [ -r /run/olympium/storage.status ]; then
+	sed 's/^/storage: /' /run/olympium/storage.status
+else
+	echo "storage: mode=unknown"
+fi
 # The color-field demo stays installed and is not opened at startup.
 # Boot tests pass these flags. A normal boot does not.
 if grep -q 'olympium.openfiles=1' /proc/cmdline 2>/dev/null; then
