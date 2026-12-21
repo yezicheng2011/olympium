@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copyright 2026 Development Desktop contributors
-# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+# SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 #
 # Installs universal cross-architecture execution support into a rootfs so
 # x86 (32-bit), x86_64 (64-bit), ARM 32-bit (armhf), and ARM 64-bit (arm64)

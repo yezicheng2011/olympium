@@ -3,7 +3,7 @@ Copyright 2026 Olympium Contributors (including Ye Zicheng / daniel.ye)
 
 First-party Olympium OS source code (Wayland compositor, VB.NET desktop &
 runtime suite, native C bridge, and ISO build scripts) is licensed under the
-Apache License, Version 2.0. See iso/LICENSE.
+Boost Software License, Version 1.0 (BSL-1.0). See LICENSE.
 
 The built ISO image (olympium-universal.iso) aggregates unmodified third-party
 components including the Linux kernel (GPL-2.0-only), GRUB (GPL-3.0-or-later),

@@ -1,5 +1,5 @@
 # Copyright 2026 Development Desktop contributors
-# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+# SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 #
 # Installed by build-iso.sh and build-iso-i386.sh. ROOT, ARCH, and REPO are set.
 

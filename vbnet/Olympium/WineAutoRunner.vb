@@ -1,5 +1,5 @@
 ' Copyright 2026 Development Desktop contributors
-' SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+' SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 '
 ' Transparent automatic Wine execution engine (olympium-wine-exec) in VB.NET.
 ' Registered with Linux binfmt_misc for MZ/PE binaries and called directly by

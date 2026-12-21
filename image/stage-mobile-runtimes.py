@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 Development Desktop contributors
-# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+# SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 """Stage the Android 17 + microG and OpenHarmony runtimes for a live image.
 
 The runtimes are several GB, so they are not copied into the root file system.
