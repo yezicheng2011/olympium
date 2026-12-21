@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Git Workflow
-- Commit and push approved changes directly to `main` without creating a pull request, unless explicitly asked to open a PR.
+- For any code modification, once you have verified and confirmed the changes yourself, commit and push directly to `main` without waiting for review or creating a pull request, unless explicitly asked to open a PR.
 
 ## Licensing
 - First-party source code in this repository is licensed under **Boost Software License, Version 1.0 (`BSL-1.0`)**.
