@@ -1,5 +1,5 @@
 ' Copyright 2026 Development Desktop contributors
-' SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+' SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 '
 ' Lawful Test App (olympium-testapp), Live Color Field (dev-swatch),
 ' and Compatibility Matrix / Mach-O probe CLI (dev-compat) in VB.NET (.NET 8).

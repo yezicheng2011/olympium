@@ -1,5 +1,5 @@
 ' Copyright 2026 Development Desktop contributors
-' SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+' SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 '
 ' Minimal zero-dependency GTK3 / GDK / Cairo / GdkPixbuf / GLib P/Invoke layer
 ' so all Olympium desktop GUI apps (Settings, Files, Install, Swatch, Test App)

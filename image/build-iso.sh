@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copyright 2026 Development Desktop contributors
-# SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+# SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 #
 # Builds a live ISO for amd64 or arm64 from Ubuntu 24.04 packages plus the
 # first-party desktop. The image is not Ubuntu.
@@ -351,7 +351,7 @@ EOF
 		"$REPO/docs/drivers.md" "$REPO/docs/runtime-layers-and-storage.md" \
 		"$ROOT/usr/share/doc/dev-desktop/"
 	cat > "$ROOT/usr/share/doc/dev-desktop/SOURCE" <<'EOF'
-First-party desktop source is licensed under the Apache License, Version 2.0.
+First-party desktop source is licensed under the Boost Software License, Version 1.0 (BSL-1.0).
 The full text is the LICENSE file in the git tree that built this image.
 
 Third-party binary packages keep their own licenses. Copyright files are under

@@ -1,11 +1,11 @@
 # Third-Party Notices — Olympium Universal OS (ISO)
 
 ## First-Party Code
-All first-party code under `iso/` (`desktop/`, `vbnet/`, `image/`, `branding/`) is licensed under **Apache License, Version 2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+All first-party code under `iso/` (`desktop/`, `vbnet/`, `image/`, `branding/`) is licensed under **Boost Software License, Version 1.0 (BSL-1.0)** ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 
 ## Third-Party Components Bundled or Invoked in the Universal ISO
 
-Every third-party package stays under its original upstream license (never relicensed to Apache-2.0). Exact installed package versions are emitted to `/usr/share/doc/dev-desktop/sbom.tsv`, and per-package copyright files are preserved under `/usr/share/doc/*/copyright`.
+Every third-party package stays under its original upstream license (never relicensed to BSL-1.0). Exact installed package versions are emitted to `/usr/share/doc/dev-desktop/sbom.tsv`, and per-package copyright files are preserved under `/usr/share/doc/*/copyright`.
 
 | Component | Role in ISO | License | Notes / Source Availability |
 | :--- | :--- | :--- | :--- |

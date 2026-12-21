@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Development Desktop contributors
- * SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+ * SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
  *
  * One install window for a file the user chose. Opening a file only inspects
  * it. Import and launch require consent. This program calls the pinned

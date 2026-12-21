@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Development Desktop contributors
- * SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+ * SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
  *
  * Shared C++20 runtime utilities for Olympium system tools, Android runtime,
  * and OpenHarmony runtime (JSON, SHA-256/SHA-1, ZIP/TAR, subprocess, flock).

@@ -1,5 +1,5 @@
 ' Copyright 2026 Development Desktop contributors
-' SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+' SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 '
 ' File browser in VB.NET (.NET 8) calling native GTK3 & Cairo.
 ' Clicking a Windows .exe automatically launches it transparently via Wine

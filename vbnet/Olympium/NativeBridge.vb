@@ -1,5 +1,5 @@
 ' Copyright 2026 Development Desktop contributors
-' SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+' SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
 '
 ' P/Invoke bindings to libolympium-native.so (confinement, libcrypt accounts,
 ' Mach-O / DMG / PKG / ICNS native decoders, Cairo dragon mark, compositor IPC)

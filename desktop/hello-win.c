@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Development Desktop contributors
- * SPDX-License-Identifier: Apache-2.0 — Licensed under the Apache License, Version 2.0. See LICENSE.
+ * SPDX-License-Identifier: BSL-1.0 — Licensed under the Boost Software License, Version 1.0. See LICENSE.
  *
  * A Windows console program built with mingw. Wine runs it. The boot test uses
  * it to prove that executing a PE directly (binfmt_misc, olympium-wine-exec)
