@@ -184,6 +184,10 @@ Namespace Olympium
             gtk_style_context_add_class(gtk_widget_get_style_context(widget), cls)
         End Sub
 
+        Public Sub RemoveCssClass(widget As IntPtr, cls As String)
+            gtk_style_context_remove_class(gtk_widget_get_style_context(widget), cls)
+        End Sub
+
         ' ---- Window & Widget ----
         <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
         Public Function gtk_window_new(winType As Integer) As IntPtr
@@ -344,6 +348,14 @@ Namespace Olympium
 
         <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
         Public Sub gtk_scrolled_window_set_min_content_height(sw As IntPtr, height As Integer)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_scrolled_window_get_vadjustment(sw As IntPtr) As IntPtr
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_adjustment_set_value(adj As IntPtr, value As Double)
         End Sub
 
         <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
@@ -618,6 +630,18 @@ Namespace Olympium
         End Sub
 
         <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_tree_view_column_set_clickable(col As IntPtr, clickable As Boolean)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_tree_view_column_set_sort_indicator(col As IntPtr, setting As Boolean)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_tree_view_column_set_sort_order(col As IntPtr, order As Integer)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
         Public Function gtk_tree_view_get_model(tv As IntPtr) As IntPtr
         End Function
 
@@ -755,6 +779,134 @@ Namespace Olympium
             If String.IsNullOrEmpty(s) Then Return ""
             Return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("""", "&quot;").Replace("'", "&apos;")
         End Function
+
+        ' ---- Events, focus, tooltips & accessibility ----
+        Public Const LibAtk As String = "libatk-1.0.so.0"
+        Public Const GDK_SHIFT_MASK As UInteger = 1UI
+        Public Const GDK_CONTROL_MASK As UInteger = 4UI
+        Public Const GDK_MOD1_MASK As UInteger = 8UI
+        Public Const GDK_SUPER_MASK As UInteger = 1UI << 26
+        Public Const GDK_HYPER_MASK As UInteger = 1UI << 27
+        Public Const GDK_META_MASK As UInteger = 1UI << 28
+        Public Const GTK_DIR_TAB_FORWARD As Integer = 0
+
+        <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+        Public Delegate Function EventCallback(widget As IntPtr, evt As IntPtr, userData As IntPtr) As Boolean
+
+        Public Sub SignalConnectEvent(widget As IntPtr, sig As String, cb As EventCallback, Optional data As IntPtr = Nothing)
+            g_signal_connect_data(widget, sig, PinDelegate(cb), data, IntPtr.Zero, 0)
+        End Sub
+
+        <DllImport(LibGdk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gdk_event_get_keyval(evt As IntPtr, ByRef keyval As UInteger) As Boolean
+        End Function
+
+        <DllImport(LibGdk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gdk_event_get_state(evt As IntPtr, ByRef state As UInteger) As Boolean
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_window_get_focus(win As IntPtr) As IntPtr
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_widget_has_focus(widget As IntPtr) As Boolean
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_widget_child_focus(widget As IntPtr, direction As Integer) As Boolean
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_widget_get_visible(widget As IntPtr) As Boolean
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_widget_get_parent(widget As IntPtr) As IntPtr
+        End Function
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_widget_set_can_focus(widget As IntPtr, canFocus As Boolean)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl, CharSet:=CharSet.Ansi)>
+        Public Sub gtk_widget_set_tooltip_text(widget As IntPtr, text As String)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_editable_select_region(editable As IntPtr, startPos As Integer, endPos As Integer)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_editable_set_position(editable As IntPtr, position As Integer)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Sub gtk_tree_view_set_model(tv As IntPtr, model As IntPtr)
+        End Sub
+
+        <DllImport(LibGtk, CallingConvention:=CallingConvention.Cdecl)>
+        Public Function gtk_widget_get_accessible(widget As IntPtr) As IntPtr
+        End Function
+
+        <DllImport(LibAtk, CallingConvention:=CallingConvention.Cdecl, CharSet:=CharSet.Ansi)>
+        Public Sub atk_object_set_name(accessible As IntPtr, name As String)
+        End Sub
+
+        <DllImport(LibAtk, CallingConvention:=CallingConvention.Cdecl, CharSet:=CharSet.Ansi)>
+        Public Sub atk_object_set_description(accessible As IntPtr, description As String)
+        End Sub
+
+        ''' <summary>Sets the screen-reader name (and optional tooltip/description) of a widget.</summary>
+        Public Sub SetAccessible(widget As IntPtr, name As String, Optional tooltip As String = Nothing)
+            Try
+                Dim acc = gtk_widget_get_accessible(widget)
+                If acc <> IntPtr.Zero Then
+                    atk_object_set_name(acc, name)
+                    If Not String.IsNullOrEmpty(tooltip) Then atk_object_set_description(acc, tooltip)
+                End If
+            Catch
+                ' No ATK on this system: accessibility names are best effort.
+            End Try
+            If tooltip IsNot Nothing Then gtk_widget_set_tooltip_text(widget, tooltip)
+        End Sub
+    End Module
+
+    ''' <summary>
+    ''' Runs actions on the GTK main loop. Safe to call from any thread:
+    ''' g_idle_add/g_timeout_add are thread-safe, and a single pinned callback
+    ''' looks the action up by id, so no delegate is pinned per call.
+    ''' </summary>
+    Public Module MainLoop
+        Private ReadOnly Pending As New System.Collections.Concurrent.ConcurrentDictionary(Of Long, Action)()
+        Private _nextId As Long
+        Private ReadOnly Callback As GtkNative.TimeoutCallback = AddressOf Dispatch
+        Private ReadOnly CallbackPtr As IntPtr = Marshal.GetFunctionPointerForDelegate(Callback)
+
+        Private Function Dispatch(data As IntPtr) As Boolean
+            Dim act As Action = Nothing
+            If Pending.TryRemove(data.ToInt64(), act) Then
+                Try
+                    act()
+                Catch ex As Exception
+                    ' Never let a managed exception unwind into GLib.
+                    Console.Error.WriteLine("Olympium: main-loop callback failed: " & ex.ToString())
+                End Try
+            End If
+            Return False
+        End Function
+
+        Public Sub Post(act As Action)
+            Dim id = System.Threading.Interlocked.Increment(_nextId)
+            Pending(id) = act
+            GtkNative.g_idle_add(CallbackPtr, New IntPtr(id))
+        End Sub
+
+        Public Sub PostDelayed(milliseconds As UInteger, act As Action)
+            Dim id = System.Threading.Interlocked.Increment(_nextId)
+            Pending(id) = act
+            GtkNative.g_timeout_add(milliseconds, CallbackPtr, New IntPtr(id))
+        End Sub
     End Module
 
 End Namespace

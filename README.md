@@ -28,7 +28,7 @@ Olympium Universal OS 是一个采用类 macOS 桌面交互、**全局单一多�
 - `desktop/`：极简 C Wayland 合成器 (`compositor.c`)、跨架构启动器 (`run.c`)、原生桥接库 (`native_bridge.c`)、Mach-O 解析 (`macbundle.c`)
 - `vbnet/`：VB.NET (.NET 8) 桌面应用与跨平台兼容管理套件
 - `image/`：通用单 ISO 打包脚本 (`build-iso.sh`、`build-universal-iso.sh`、`stage-crossarch.sh`、`stage-mobile-slim.sh`、`slim-rootfs.sh`、`install-wine.sh`、`install-darling.sh`)
-- `docs/` & `validation/`：技术文档与校验套件
+- `docs/` & `validation/`：技术文档与校验套件（内置 Files 使用与快捷键说明见 [docs/files-app.md](docs/files-app.md)）
 - `BUILD_ISO.txt`：完整打包命令手册
 - `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`：第一方 BSL-1.0 许可证与 ISO 内全部第三方组件许可清单（Linux 内核 GPL-2.0、GRUB GPL-3.0、QEMU GPL-2.0、Wine LGPL-2.1、Darling GPL-3.0 + APSL 等）
 

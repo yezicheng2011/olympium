@@ -9,5 +9,8 @@ all: build
 build:
 	$(DOTNET) build Olympium/Olympium.vbproj -c $(CONFIG) -o $(OUT_DIR) --nologo
 
+test:
+	$(DOTNET) run --project Olympium.Tests/Olympium.Tests.vbproj -c $(CONFIG) --nologo
+
 clean:
-	rm -rf $(OUT_DIR) Olympium/bin Olympium/obj
+	rm -rf $(OUT_DIR) Olympium/bin Olympium/obj Olympium.Tests/bin Olympium.Tests/obj
